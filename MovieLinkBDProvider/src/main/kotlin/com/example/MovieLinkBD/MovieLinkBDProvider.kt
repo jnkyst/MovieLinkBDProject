@@ -560,12 +560,21 @@ class MovieLinkBDProvider : MainAPI() {
 
                 // data = series url | season | episode  (everything needed to
                 // re-resolve live at playback time)
-                newEpisode("mlbd|$url|$season|$epNo") {
-                    this.name = name
-                    this.season = season
-                    this.episode = epNo
-                    this.posterUrl = poster
-                }
+                // fix = false: without it CloudStream runs fixUrl() on the
+                // payload and prefixes mainUrl, turning "mlbd|..." into
+                // "https://host//mlbd|...", which no longer parses at playback.
+                newEpisode(
+                    url = "mlbd|$url|$season|$epNo",
+                    initializer = {
+                        this.name = name
+                        this.season = season
+                        this.episode = epNo
+                        this.posterUrl = poster
+                    },
+                    // MUST be false: otherwise fixUrl() prefixes mainUrl and the
+                    // payload becomes "https://host//mlbd|..." at playback.
+                    fix = false
+                )
             }.sortedWith(compareBy({ it.season }, { it.episode }))
 
             if (episodes.isNotEmpty()) {
@@ -596,7 +605,14 @@ class MovieLinkBDProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         Log.i(TAG, "loadLinks data=${data.take(120)}")
-        if (!data.startsWith("mlbd|")) {
+
+        // Defensive: if the payload was ever prefixed by fixUrl (older builds
+        // stored it that way), recover the part we care about.
+        val payload = data.substringAfter("mlbd|", "").let {
+            if (it.isBlank()) "" else "mlbd|$it"
+        }
+
+        if (!data.contains("mlbd|")) {
             Log.e(TAG, "loadLinks: payload not ours: ${data.take(80)}")
             return false
         }
@@ -607,7 +623,7 @@ class MovieLinkBDProvider : MainAPI() {
         ensureContentHost()
         Log.i(TAG, "loadLinks: host=${hostOf(mainUrl)}")
 
-        val parts = data.split("|")
+        val parts = (if (payload.isNotBlank()) payload else data).split("|")
         val isMovie = parts.getOrNull(1) == "movie"
 
         // Which anchors to play

@@ -1,7 +1,7 @@
 // Build metadata for the MovieLinkBD plugin.
 // Docs: https://recloudstream.github.io/csdocs/devs/using-plugin-template/
 
-version = 5
+version = 6
 
 cloudstream {
     description = "Movies & web series from MovieLinkBD (Hindi / Bollywood / dual-audio)"
