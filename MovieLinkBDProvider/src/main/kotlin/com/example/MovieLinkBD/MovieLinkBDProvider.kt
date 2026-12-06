@@ -546,24 +546,21 @@ class MovieLinkBDProvider : MainAPI() {
                 val name = card.selectFirst("h5, .mlbd-episode-title")?.text()?.trim()
                     ?: "S${"%02d".format(season)} • Episode $epNo"
 
-                // One episode card can carry several quality anchors.
-                // USER RULE: only 720p and 1080p+ are kept, so a card that has
-                // just a 480p option is skipped entirely.
-                val links = card.select("a[data-dl]").mapNotNull { a ->
-                    val label = a.text().trim()
-                    if (!passesQualityFilter(label)) return@mapNotNull null
-                    val decoded = decodeAnchor(a)
-                    if (decoded.isBlank()) null
-                    else """{"q":"$label","u":"$decoded"}"""
-                }
-                if (links.isEmpty()) return@mapNotNull null
+                // Quick check that this card is even usable, but do NOT store
+                // the tokens: they are volatile (they rotate with the host) and
+                // a payload built from them expires silently. Playback re-fetches
+                // the series page and re-decodes fresh anchors instead.
+                val usable = card.select("a[data-dl]").any { passesQualityFilter(it.text().trim()) }
+                if (!usable) return@mapNotNull null
 
                 // Combined ranges (data-range-start/end) become multiple episodes.
                 if (rangeEnd > epNo + 1) {
                     return@mapNotNull null
                 }
 
-                newEpisode("mlbd|$name|${links.joinToString(";")}") {
+                // data = series url | season | episode  (everything needed to
+                // re-resolve live at playback time)
+                newEpisode("mlbd|$url|$season|$epNo") {
                     this.name = name
                     this.season = season
                     this.episode = epNo
@@ -581,15 +578,8 @@ class MovieLinkBDProvider : MainAPI() {
             }
         }
 
-        // ── Movie: keep decoded download anchors for loadLinks ───────────
-        val encoded = downloadAnchors.mapNotNull { a ->
-            val label = a.text().trim()
-            if (!passesQualityFilter(label)) return@mapNotNull null
-            val decoded = decodeAnchor(a)
-            if (decoded.isBlank()) null else """{"q":"$label","u":"$decoded"}"""
-        }
-
-        return newMovieLoadResponse(title, url, TvType.Movie, "mlbd|movie|${encoded.joinToString(";")}") {
+        // ── Movie: same policy — store the page url, re-resolve at play time ──
+        return newMovieLoadResponse(title, url, TvType.Movie, "mlbd|movie|$url") {
             this.posterUrl = poster
             this.plot = plot
             this.year = year
@@ -605,80 +595,150 @@ class MovieLinkBDProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        var found = false
-
-        // Format: mlbd|<label>|{"q":"…","u":"…"};{"q":"…","u":"…"}
-        val linksPart = data.substringAfter("mlbd|", data).substringAfter("|", "")
-        if (linksPart.isBlank()) {
-            Log.e(TAG, "loadLinks: EMPTY payload — episode data was not stored")
+        Log.i(TAG, "loadLinks data=${data.take(120)}")
+        if (!data.startsWith("mlbd|")) {
+            Log.e(TAG, "loadLinks: payload not ours: ${data.take(80)}")
             return false
         }
 
-        // Playback can happen long after load(); the host rotates underneath us
-        // and the apex hub answers /file/ with its landing page (0 links).
+        // Playback happens later than load(); the host rotates and every stored
+        // /file/ token becomes worthless. So resolve the LIVE page now and
+        // decode fresh anchors instead of trusting the payload.
         ensureContentHost()
-        Log.i(TAG, "loadLinks: host=${hostOf(mainUrl)} payload=${linksPart.length}B")
+        Log.i(TAG, "loadLinks: host=${hostOf(mainUrl)}")
 
-        val entries = Regex("""\{"q":"([^"]*)","u":"([^"]*)"}""").findAll(linksPart)
-            .map { it.groupValues[1] to it.groupValues[2].replace("\\/", "/") }
-            .toList()
+        val parts = data.split("|")
+        val isMovie = parts.getOrNull(1) == "movie"
 
-        // Defensive fallback: if the JSON blobs did not survive the episode
-        // round-trip, recover the raw /file/ paths (quality label unknown, so
-        // they are only accepted when they are the sole content present).
-        val pairs = if (entries.isNotEmpty()) entries
-        else linksPart.split(";", ",")
-            .map { it.trim().replace("\\/", "/") }
-            .filter { it.startsWith("/file/") || it.contains("/file/") }
-            .map { "" to it }
-
-        if (pairs.isEmpty()) {
-            Log.e(TAG, "loadLinks: no parsable entries in payload")
-            return false
+        // Which anchors to play
+        val fresh = if (isMovie) {
+            val pageUrl = parts.getOrNull(2).orEmpty()
+            if (pageUrl.isBlank()) return false
+            anchorsFrom(pageUrl, season = null, episode = null)
+        } else {
+            val seriesUrl = parts.getOrNull(1).orEmpty()
+            val season = parts.getOrNull(2)?.toIntOrNull() ?: 1
+            val episode = parts.getOrNull(3)?.toIntOrNull()
+            if (seriesUrl.isBlank() || episode == null) {
+                Log.e(TAG, "loadLinks: bad episode payload")
+                return false
+            }
+            anchorsFrom(seriesUrl, season, episode)
         }
 
-        for ((qualityLabel, decodedPath) in pairs) {
-            if (decodedPath.isBlank()) continue
+        if (fresh.isEmpty()) {
+            Log.e(TAG, "loadLinks: 0 fresh anchors (>=720p) for this title")
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = "⚠ no >=720p anchors on page (host=${hostOf(mainUrl)})",
+                    url = "https://movielinkbd.com/",
+                    type = ExtractorLinkType.VIDEO,
+                ) { this.quality = 720 }
+            )
+            return false
+        }
+        Log.i(TAG, "loadLinks: ${fresh.size} fresh anchors")
 
-            // ── 720p / 1080p+ only ──────────────────────────────────────
-            // (when the label was lost we cannot prove the quality; the site
-            //  only exposes >=720p anchors for most titles, so allow it)
-            if (qualityLabel.isNotBlank() && !passesQualityFilter(qualityLabel)) continue
+        val diagnostics = mutableListOf<String>()
+        diagnostics.add("host=${hostOf(mainUrl)}")
+        diagnostics.add("anchors=${fresh.size}")
 
-            val resolved = resolveFile(decodedPath)
+        var found = false
+        for ((label, path) in fresh) {
+            val resolved = resolveFile(path)
             if (resolved == null) {
-                Log.e(TAG, "loadLinks: resolve FAILED for [${qualityLabel}] $decodedPath")
+                Log.e(TAG, "loadLinks: resolve FAILED [$label] $path")
+                diagnostics.add("fail:$label")
                 continue
             }
-
-            // Season-pack zips are not playable by ExoPlayer — skip them.
             if (resolved.isZip) {
-                Log.w(TAG, "loadLinks: skipping zip pack ${resolved.fileName}")
+                Log.w(TAG, "loadLinks: zip pack, skipping ${resolved.fileName}")
                 continue
             }
-
-            val quality = qualityOf(qualityLabel) ?: 720
-            Log.i(TAG, "loadLinks: +${qualityLabel} -> $quality ${resolved.fileName.take(48)}")
-            val ext = resolved.url.substringBefore('?').substringAfterLast('.', "mkv")
+            val quality = qualityOf(label) ?: 720
             val kind = if (resolved.url.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-
-            newExtractorLink(
-                source = this.name,
-                name = "$name [$qualityLabel]",
-                url = resolved.url,
-                type = kind,
-            ) {
-                this.referer = "${mainUrl.trimEnd('/')}/"
-                this.quality = quality
-                this.headers = mapOf(
-                    "User-Agent" to USER_AGENT,
-                    "Referer" to "${mainUrl.trimEnd('/')}/",
-                )
-            }
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = "$name [$label]",
+                    url = resolved.url,
+                    type = kind,
+                ) {
+                    this.referer = "${mainUrl.trimEnd('/')}/"
+                    this.quality = quality
+                    this.headers = mapOf(
+                        "User-Agent" to USER_AGENT,
+                        "Referer" to "${mainUrl.trimEnd('/')}/",
+                    )
+                }
+            )
+            Log.i(TAG, "loadLinks: + ${label} q=$quality ${resolved.fileName.take(48)}")
             found = true
-            if (ext.isNotBlank()) Unit // keep ext for potential debugging
+        }
+
+        Log.i(TAG, "loadLinks: done, found=$found")
+
+        // If nothing resolved, surface WHY on screen instead of the opaque
+        // "No Links Found". A diagnostics entry is reported as a link so the
+        // reason is readable on the device.
+        if (!found) {
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = "⚠ ${diagnostics.joinToString(" | ").take(90)}",
+                    url = "https://movielinkbd.com/",
+                    type = ExtractorLinkType.VIDEO,
+                ) { this.quality = 720 }
+            )
         }
         return found
+    }
+
+    /**
+     * Re-fetches a title page and returns its LIVE (label, /file/ path) anchors,
+     * already filtered to >=720p. Season/episode of null means "whole page".
+     */
+    private suspend fun anchorsFrom(
+        pageUrl: String,
+        season: Int?,
+        episode: Int?,
+    ): List<Pair<String, String>> {
+        val doc = try { getDoc(pageUrl) } catch (e: Exception) {
+            Log.e(TAG, "anchorsFrom: fetch failed ${e.message}")
+            return emptyList()
+        }
+
+        // Locate the scope: one episode card, or the whole page for a movie.
+        val scopes: List<Element> = if (episode != null) {
+            val cards = doc.select("div.ep-card[data-episode-number]")
+            val want = cards.filter { card ->
+                val s = card.attr("data-season-number").toIntOrNull()
+                    ?: card.attr("data-range-start").toIntOrNull() ?: 1
+                val e = card.attr("data-episode-number").toIntOrNull()
+                (s == season) && (e == episode)
+            }
+            if (want.isNotEmpty()) want
+            else cards.filter { it.attr("data-episode-number").toIntOrNull() == episode }
+        } else {
+            listOf(doc)
+        }
+
+        if (scopes.isEmpty()) {
+            Log.e(TAG, "anchorsFrom: episode S$season E$episode not on page")
+            return emptyList()
+        }
+
+        val out = mutableListOf<Pair<String, String>>()
+        for (scope in scopes) {
+            scope.select("a[data-dl]").forEach { a ->
+                val label = a.text().trim()
+                if (!passesQualityFilter(label)) return@forEach
+                val path = decodeAnchor(a)
+                if (path.isNotBlank()) out.add(label to path)
+            }
+        }
+        return out
     }
 
     companion object {
