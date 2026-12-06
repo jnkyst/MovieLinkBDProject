@@ -24,6 +24,10 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import android.util.Log
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -534,48 +538,67 @@ class MovieLinkBDProvider : MainAPI() {
         // Download targets on this page (movie: quality-labelled anchors).
         val downloadAnchors = doc.select("a[data-dl]")
 
-        // ── Series: episode card grid ────────────────────────────────────
+        // ── Series: episode card grid ────────────────────────────────
         val episodeCards = doc.select("div.ep-card[data-episode-number]")
         if (episodeCards.isNotEmpty()) {
-            val episodes = episodeCards.mapNotNull { card ->
-                val season = card.attr("data-season-number").toIntOrNull()
+            // The site renders ONE card per quality-set and packs multi-episode
+            // ranges into a single card, e.g.
+            //   data-episode-number="22" data-range-start="22" data-range-end="24"
+            // means that one card holds episodes 22, 23 AND 24. Emitting only
+            // the first number silently hides 23 and 24. Also, episodes are
+            // listed newest-first on the page, and some cards carry no
+            // data-season-number at all.
+            //
+            // So: expand every card across start..end, merge duplicates (same
+            // run of quality anchors = same episode), then sort ascending.
+            data class Ep(val season: Int, val num: Int, val card: Element)
+
+            val found = mutableListOf<Ep>()
+            val seen = mutableSetOf<String>()
+
+            episodeCards.forEach { card ->
+                val attrSeason = card.attr("data-season-number").toIntOrNull()
+                val startNo = card.attr("data-episode-number").toIntOrNull()
                     ?: card.attr("data-range-start").toIntOrNull()
-                    ?: 1
-                val epNo = card.attr("data-episode-number").toIntOrNull() ?: return@mapNotNull null
-                val rangeEnd = card.attr("data-range-end").toIntOrNull() ?: epNo
-                val name = card.selectFirst("h5, .mlbd-episode-title")?.text()?.trim()
-                    ?: "S${"%02d".format(season)} • Episode $epNo"
+                    ?: return@forEach
+                val endNo = card.attr("data-range-end").toIntOrNull() ?: startNo
 
-                // Quick check that this card is even usable, but do NOT store
-                // the tokens: they are volatile (they rotate with the host) and
-                // a payload built from them expires silently. Playback re-fetches
-                // the series page and re-decodes fresh anchors instead.
+                // A card with no usable >=720p anchor is still worth keeping if
+                // it covers several episodes: expand it anyway, so the user sees
+                // that the episodes exist rather than a gap.
                 val usable = card.select("a[data-dl]").any { passesQualityFilter(it.text().trim()) }
-                if (!usable) return@mapNotNull null
 
-                // Combined ranges (data-range-start/end) become multiple episodes.
-                if (rangeEnd > epNo + 1) {
-                    return@mapNotNull null
+                val season = attrSeason
+                    ?: card.attr("data-range-start").toIntOrNull()?.let { 1 }
+                    ?: 1
+
+                // Guard against absurd ranges (site typos).
+                val span = (endNo - startNo).coerceIn(0, 24)
+                for (n in startNo..(startNo + span)) {
+                    if (!usable && span == 0) continue          // single-ep card with nothing playable
+                    val key = "$season:$n"
+                    if (!seen.add(key)) continue                // duplicate card for same episode
+                    found.add(Ep(season, n, card))
                 }
+            }
 
-                // data = series url | season | episode  (everything needed to
-                // re-resolve live at playback time)
-                // fix = false: without it CloudStream runs fixUrl() on the
-                // payload and prefixes mainUrl, turning "mlbd|..." into
-                // "https://host//mlbd|...", which no longer parses at playback.
-                newEpisode(
-                    url = "mlbd|$url|$season|$epNo",
-                    initializer = {
-                        this.name = name
-                        this.season = season
-                        this.episode = epNo
-                        this.posterUrl = poster
-                    },
-                    // MUST be false: otherwise fixUrl() prefixes mainUrl and the
-                    // payload becomes "https://host//mlbd|..." at playback.
-                    fix = false
-                )
-            }.sortedWith(compareBy({ it.season }, { it.episode }))
+            val episodes = found
+                .sortedWith(compareBy({ it.season }, { it.num }))   // ASCENDING
+                .map { ep ->
+                    val label = "S${"%02d".format(ep.season)} • Episode ${ep.num}"
+                    newEpisode(
+                        url = "mlbd|$url|${ep.season}|${ep.num}",
+                        initializer = {
+                            this.name = label
+                            this.season = ep.season
+                            this.episode = ep.num
+                            this.posterUrl = poster
+                        },
+                        // MUST be false: otherwise fixUrl() prefixes mainUrl and the
+                        // payload becomes "https://host//mlbd|..." at playback.
+                        fix = false
+                    )
+                }
 
             if (episodes.isNotEmpty()) {
                 return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
@@ -660,11 +683,27 @@ class MovieLinkBDProvider : MainAPI() {
         diagnostics.add("host=${hostOf(mainUrl)}")
         diagnostics.add("anchors=${fresh.size}")
 
+        // Resolve all anchors CONCURRENTLY. Sequential chooser hops were the
+        // main cause of the long "waiting for links" delay: each link needs up
+        // to 3 HTTP round-trips, and 5 qualities in series = 15 requests.
         var found = false
-        for ((label, path) in fresh) {
-            val resolved = resolveFile(path)
+        val results = kotlinx.coroutines.coroutineScope {
+            fresh.map { (label, path) ->
+                async {
+                    val r = try {
+                        withTimeoutOrNull(RESOLVE_TIMEOUT_MS) { resolveFile(path) }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "loadLinks: timeout/err [$label] ${e.message}")
+                        null
+                    }
+                    label to r
+                }
+            }.awaitAll()
+        }
+
+        for ((label, resolved) in results) {
             if (resolved == null) {
-                Log.e(TAG, "loadLinks: resolve FAILED [$label] $path")
+                Log.e(TAG, "loadLinks: resolve FAILED [$label]")
                 diagnostics.add("fail:$label")
                 continue
             }
@@ -728,14 +767,25 @@ class MovieLinkBDProvider : MainAPI() {
         // Locate the scope: one episode card, or the whole page for a movie.
         val scopes: List<Element> = if (episode != null) {
             val cards = doc.select("div.ep-card[data-episode-number]")
+
+            // A card may cover a RANGE of episodes (e.g. 22..24). The stored
+            // payload holds the individual episode number, so match on the
+            // range rather than on data-episode-number alone.
+            fun covers(card: Element, ep: Int): Boolean {
+                val start = card.attr("data-episode-number").toIntOrNull()
+                    ?: card.attr("data-range-start").toIntOrNull() ?: return false
+                val end = card.attr("data-range-end").toIntOrNull() ?: start
+                val lo = minOf(start, end)
+                val hi = maxOf(start, end)
+                return ep in lo..hi
+            }
+
             val want = cards.filter { card ->
-                val s = card.attr("data-season-number").toIntOrNull()
-                    ?: card.attr("data-range-start").toIntOrNull() ?: 1
-                val e = card.attr("data-episode-number").toIntOrNull()
-                (s == season) && (e == episode)
+                val s = card.attr("data-season-number").toIntOrNull() ?: 1
+                (s == season) && covers(card, episode)
             }
             if (want.isNotEmpty()) want
-            else cards.filter { it.attr("data-episode-number").toIntOrNull() == episode }
+            else cards.filter { covers(it, episode) }   // season attribute missing
         } else {
             listOf(doc)
         }
@@ -759,6 +809,9 @@ class MovieLinkBDProvider : MainAPI() {
 
     companion object {
         private const val TAG = "MovieLinkBD"
+
+        /** Cap on one link's chooser walk, so a dead CDN can't stall the list. */
+        private const val RESOLVE_TIMEOUT_MS = 12_000L
 
         const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
