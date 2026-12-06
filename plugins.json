@@ -3,7 +3,7 @@
         "iconUrl": "https://img.movielinkapp.com/img/movielinkbd.webp",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-        "fileSize": 698092,
+        "fileSize": 699070,
         "status": 1,
         "language": "hi",
         "authors": [
@@ -13,7 +13,7 @@
             "Movie",
             "TvSeries"
         ],
-        "version": 2,
+        "version": 3,
         "internalName": "MovieLinkBDProvider",
         "description": "Movies & web series from MovieLinkBD (Hindi / Bollywood / dual-audio)",
         "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/MovieLinkBDProvider.cs3",

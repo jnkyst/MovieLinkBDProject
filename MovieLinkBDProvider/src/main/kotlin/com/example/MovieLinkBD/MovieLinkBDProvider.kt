@@ -23,6 +23,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * MovieLinkBD provider for CloudStream.
@@ -68,7 +69,10 @@ class MovieLinkBDProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     override val mainPage = mainPageOf(
-        "https://movielinkbd.com/" to "Latest Releases",
+        // NOTE: the absolute hub URL is NOT usable here — movielinkbd.com is a
+        // landing page and never contains div.movie-card. Row 1 must be a
+        // relative path so it is resolved against the live content host.
+        "/new" to "Latest Releases",
         "/bollywood" to "Bollywood",
         "/drama" to "Web Series",
         "/anime" to "Anime",
@@ -111,56 +115,75 @@ class MovieLinkBDProvider : MainAPI() {
     /**
      * Current content host.
      *
-     * Verified behaviour (2026-12-05):
-     *  - `movielinkbd.com` is the landing hub and works, but its body mostly
-     *    links to apex mirrors (movielinkbd.tv etc.). Those apex hosts sit
-     *    behind a Cloudflare JS challenge (HTTP 403, `cf-mitigated:
-     *    challenge`) and are NOT usable by a plain HTTP client.
-     *  - The only reliable signal for the live content host is the card
-     *    link inside the hub's `mlbd-cat-card` / "See all" anchors — e.g.
-     *    `https://xjhzbr.movielinkbd.de/new`. Those are generated subdomains
-     *    (`<random>.movielinkbd.de`).
-     *  - Generated subdomains 302 to the current live one when retired, so
-     *    once we hold *any* subdomain the next request self-heals.
+     * Verified behaviour (2026-12-06):
+     *  - `movielinkbd.com` is a thin landing hub. It NEVER contains
+     *    `div.movie-card` — only `a.mlbd-cat-card` tiles — so it can never be
+     *    used to build home rows. Fetching `/bollywood` on the hub returns
+     *    200 with zero cards.
+     *  - The catalogue lives on generated subdomains (`<random>.movielinkbd.de`).
+     *    Retired ones 302 to the current live host, e.g.
+     *    xjhzbr / 3dfgy8 / qf48yd all redirect to 8yf5fw today.
+     *  - Therefore we resolve a candidate and then VERIFY it actually serves
+     *    listings before committing to it. If the hub is unreachable or
+     *    unparseable we fall back to a list of known subdomains, which
+     *    self-heal through the 302 chain.
      */
+    private val knownHosts = listOf("xjhzbr", "3dfgy8", "qf48yd", "8yf5fw")
+
+    /** Cheap liveness probe: does this base really serve a listing grid? */
+    private suspend fun servesListing(base: String): Boolean {
+        return try {
+            val doc = app.get("${base.trimEnd('/')}/new", allowRedirects = true).document
+            noteHost(app.get("${base.trimEnd('/')}/new").url.toString())
+            doc.select("div.movie-card").size > 0
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     private suspend fun contentBase(): String {
         val current = hostOf(mainUrl)
+        // Already a generated subdomain (>= 2 dots) — trust it; getDoc self-heals.
         if (current.count { it == '.' } >= 2 && isSiteHost(current)) return mainUrl
 
-        return try {
+        // 1) Ask the hub which content subdomain it links to.
+        val candidates = mutableListOf<String>()
+        try {
             val resp = app.get(mainUrl, allowRedirects = true)
             noteHost(resp.url.toString())
             val body = resp.text
-
-            // Prefer hosts that appear in real content links (generated subdomains).
-            val fromCards = Regex(
+            candidates += Regex(
                 """href=["']https://([a-z0-9-]+\.movielinkbd\.[a-z.]+)/[a-z0-9-]+/[^"']*["']""",
                 RegexOption.IGNORE_CASE
             ).findAll(body)
                 .map { it.groupValues[1].lowercase().removePrefix("www.") }
                 .filter { it.count { c -> c == '.' } >= 2 && isSiteHost(it) }
                 .groupingBy { it }.eachCount()
+                .entries.sortedByDescending { it.value }
+                .map { it.key }
+        } catch (e: Exception) {
+            // hub unreachable — fall through to the seeded hosts
+        }
 
-            fromCards.maxByOrNull { it.value }?.key?.let { host ->
-                mainUrl = "https://$host/"
+        // 2) Seeded subdomains (they 302 to the live host).
+        candidates += knownHosts.map { "$it.movielinkbd.de" }
+
+        // 3) Pick the first candidate that actually serves listings.
+        for (host in candidates.distinct()) {
+            val base = "https://$host"
+            if (servesListing(base)) {
+                mainUrl = "$base/"
                 return mainUrl
             }
-
-            // Fallback: whatever host the hub redirected us to, if it is a subdomain.
-            val viaRedirect = hostOf(resp.url.toString())
-            if (viaRedirect.count { it == '.' } >= 2 && isSiteHost(viaRedirect)) {
-                mainUrl = "https://$viaRedirect/"
-            }
-            mainUrl
-        } catch (e: Exception) {
-            mainUrl
         }
+        return mainUrl
     }
 
     /** GET with host self-heal: any redirect to another movielinkbd host re-anchors. */
     private suspend fun getDoc(url: String): Document {
         val target = absUrl(url)
         val resp = app.get(target, allowRedirects = true)
+        absorbCookies(resp.headers.values("set-cookie"))
         noteHost(resp.url.toString())
 
         // Apex mirrors answer 403 with a Cloudflare challenge; re-resolve the
@@ -181,6 +204,30 @@ class MovieLinkBDProvider : MainAPI() {
         return resp.document
     }
 
+    // ── Session cookies ──────────────────────────────────────────────────
+    //
+    // The site issues `mlbd_v76_*` cookies when a content page loads, and the
+    // /file/<token> download chooser REJECTS tokens presented without them:
+    //   "⚠️ This link is invalid or expired"
+    // That was the cause of "No Links Found" at playback time.
+    //
+    // NiceHttp exposes a shared defaultCookies map, so we mirror every
+    // Set-Cookie the site sends into it and the chooser requests carry them.
+
+    private val cookieJar = ConcurrentHashMap<String, String>()
+
+    private fun absorbCookies(setCookieHeaders: List<String>?) {
+        setCookieHeaders?.forEach { raw ->
+            val pair = raw.substringBefore(';')
+            val name = pair.substringBefore('=').trim()
+            val value = pair.substringAfter('=', "").trim()
+            if (name.isNotEmpty()) cookieJar[name] = value
+        }
+        if (cookieJar.isNotEmpty()) {
+            app.defaultCookies = HashMap(cookieJar)
+        }
+    }
+
     // ── Parsing listings ─────────────────────────────────────────────────
 
     private fun listingScope(doc: Document): List<Element> {
@@ -199,15 +246,20 @@ class MovieLinkBDProvider : MainAPI() {
 
         val title = card.selectFirst("img")?.attr("alt")?.takeIf { it.isNotBlank() }
             ?: a.attr("title").takeIf { it.isNotBlank() }
+            ?: card.selectFirst("h3, h2, .title, .movie-title")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: a.text().trim().takeIf { it.isNotBlank() }
             ?: return null
+
+        // mlbd-cat-card alt text carries a "— Movie" suffix; strip it.
+        val cleanTitle = title.substringBefore(" — Movie").substringBefore(" — TV").trim()
         val poster = card.selectFirst("img")?.let { img ->
             img.attr("data-src").takeIf { it.isNotBlank() } ?: img.attr("src")
         }?.takeIf { it.startsWith("http") }
 
         val isSeries = href.contains("/drama/") || href.contains("/anime/") ||
-                Regex("""\bS\d{1,2}\b|\b(ep|episode)s?\b""", RegexOption.IGNORE_CASE).containsMatchIn(title)
+                Regex("""\bS\d{1,2}\b|\b(ep|episode)s?\b""", RegexOption.IGNORE_CASE).containsMatchIn(cleanTitle)
 
-        return newMovieSearchResponse(title, href, if (isSeries) TvType.TvSeries else TvType.Movie) {
+        return newMovieSearchResponse(cleanTitle, href, if (isSeries) TvType.TvSeries else TvType.Movie) {
             this.posterUrl = poster
         }
     }
@@ -223,15 +275,30 @@ class MovieLinkBDProvider : MainAPI() {
     // ── 2) Home page ─────────────────────────────────────────────────────
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val base = contentBase()
+        val base = contentBase().trimEnd('/')
         val path = request.data
-        val url = if (path.startsWith("http")) path else base.trimEnd('/') + path
-        val pagedUrl = if (page <= 1) url else url.trimEnd('/') + "/page/$page"
 
-        val doc = getDoc(pagedUrl)
-        val items = listingScope(doc).mapNotNull { cardToSearch(it) }
-        val hasNext = items.isNotEmpty()
-        return newHomePageResponse(request.name, items, hasNext)
+        // Every row is a relative content path on the live host. If a row ever
+        // points at the bare hub, retarget it to /new — the hub has no cards.
+        val resolved = when {
+            path.isBlank() || path == "/" || path.contains("movielinkbd.com") -> "$base/new"
+            path.startsWith("http") -> path
+            else -> base + path
+        }
+        val pagedUrl = if (page <= 1) resolved else resolved.trimEnd('/') + "/page/$page"
+
+        var items = listingScope(getDoc(pagedUrl)).mapNotNull { cardToSearch(it) }
+
+        // Self-heal: an empty row normally means the host rotated mid-session.
+        if (items.isEmpty()) {
+            mainUrl = "https://movielinkbd.com/"       // force a re-resolve
+            val fresh = contentBase().trimEnd('/')
+            val retry = if (page <= 1) fresh + (if (path.startsWith("/")) path else "/new")
+                        else fresh + (if (path.startsWith("/")) path else "/new") + "/page/$page"
+            items = listingScope(getDoc(retry)).mapNotNull { cardToSearch(it) }
+        }
+
+        return newHomePageResponse(request.name, items, items.isNotEmpty())
     }
 
     // ── XOR decoder (port of the site's own `dec()`) ─────────────────────
@@ -263,33 +330,53 @@ class MovieLinkBDProvider : MainAPI() {
     // ── `/file/` chooser chain → final CDN URL ───────────────────────────
 
     /**
-     * Walks `/file/<token>` chooser hops until a hop exposes the direct CDN
-     * link. Verified 2026-12-05: the final button markup varies
-     * (`a.fsl-download`, later `a.btn-fslturbo`), so detection is by
-     * destination, not class: any anchor pointing at the file CDN
-     * (`*.workers.dev`, `*.movielinkbdcdn*`, or an actual media extension).
-     * `/file/` tokens expire, so links are resolved on demand in loadLinks.
+     * Walks `/file/<token>` chooser hops until a hop exposes the direct CDN link.
+     *
+     * Two hard-won facts (verified 2026-12-06):
+     *  - The chooser returns "This link is invalid or expired" unless the
+     *    session cookies set by the series/movie page are sent with it.
+     *  - For COMPLETED seasons every anchor resolves to a **season-pack .zip**
+     *    (e.g. `Panchayat.S05.Ep[1-8].720p...zip`, 4.27 GB, application/zip).
+     *    ExoPlayer cannot play a zip, so those links must be discarded —
+     *    otherwise the player shows "No Links Found".
      */
-    private val cdnHostRegex = Regex("""(workers\.dev|movielinkbdcdn|cloudfront|r2\.dev|b-cdn)""", RegexOption.IGNORE_CASE)
-    private val mediaExtRegex = Regex("""\.(mp4|mkv|m4v|webm|m3u8|avi)($|\?)""", RegexOption.IGNORE_CASE)
+    private val cdnHostRegex =
+        Regex("""(workers\.dev|movielinkbdcdn|cloudfront|r2\.dev|b-cdn)""", RegexOption.IGNORE_CASE)
+    private val mediaExtRegex =
+        Regex("""\.(mp4|mkv|m4v|webm|m3u8|avi)($|\?)""", RegexOption.IGNORE_CASE)
+    private val zipRegex = Regex("""\.zip($|\?)""", RegexOption.IGNORE_CASE)
 
-    private fun isFinalMedia(url: String): Boolean =
-        cdnHostRegex.containsMatchIn(url) || mediaExtRegex.containsMatchIn(url)
+    private data class Resolved(val url: String, val fileName: String, val isZip: Boolean)
 
-    private suspend fun resolveFile(startPath: String): String? {
+    private suspend fun resolveFile(startPath: String): Resolved? {
         var hop = absUrl(startPath)
-        if (isFinalMedia(hop)) return hop
-
         repeat(5) {
-            val doc = try { getDoc(hop) } catch (e: Exception) { return null }
+            val resp = try { app.get(hop, allowRedirects = true) } catch (e: Exception) { return null }
+            absorbCookies(resp.headers.values("set-cookie"))
+            noteHost(resp.url.toString())
 
-            // The final chooser page always exposes at least one direct CDN link.
-            doc.select("a[href]")
+            val doc = resp.document
+            val html = resp.text
+
+            // Expired/invalid token page — nothing to salvage.
+            if (html.contains("invalid or expired", ignoreCase = true)) return null
+
+            // Filename is printed on the final chooser page; use it to detect packs.
+            val fileName = Regex("""MovieLinkBD\.com - ([^<"\n]+)""")
+                .find(html)?.groupValues?.get(1)?.trim()
+                ?: ""
+
+            val cdnLink = doc.select("a[href]")
                 .map { absUrl(it.attr("href")) }
-                .firstOrNull { it.startsWith("http") && isFinalMedia(it) }
-                ?.let { return it }
+                .firstOrNull { it.startsWith("http") && cdnHostRegex.containsMatchIn(it) }
 
-            // Otherwise descend into the next /file/ chooser hop.
+            if (cdnLink != null) {
+                val isZip = zipRegex.containsMatchIn(cdnLink) ||
+                        zipRegex.containsMatchIn(fileName) ||
+                        fileName.contains(".zip", ignoreCase = true)
+                return Resolved(cdnLink, fileName, isZip)
+            }
+
             val next = doc.select("a[href*=/file/]")
                 .map { absUrl(it.attr("href")) }
                 .firstOrNull { it.contains("/file/") && it != hop }
@@ -297,6 +384,20 @@ class MovieLinkBDProvider : MainAPI() {
             hop = next
         }
         return null
+    }
+
+    /**
+     * USER RULE: only 720p and 1080p-and-above are offered.
+     * Filters out 480p, 360p, cam rips, and anything without an explicit
+     * resolution >= 720.
+     */
+    private fun qualityOf(label: String): Int? =
+        Regex("""(\d{3,4})\s*p""", RegexOption.IGNORE_CASE)
+            .find(label)?.groupValues?.get(1)?.toIntOrNull()
+
+    private fun passesQualityFilter(label: String): Boolean {
+        val q = qualityOf(label) ?: return false
+        return q >= 720
     }
 
     // ── 3) Details page ──────────────────────────────────────────────────
@@ -346,11 +447,15 @@ class MovieLinkBDProvider : MainAPI() {
                 val name = card.selectFirst("h5, .mlbd-episode-title")?.text()?.trim()
                     ?: "S${"%02d".format(season)} • Episode $epNo"
 
-                // One episode card can carry several quality anchors; keep them all.
+                // One episode card can carry several quality anchors.
+                // USER RULE: only 720p and 1080p+ are kept, so a card that has
+                // just a 480p option is skipped entirely.
                 val links = card.select("a[data-dl]").mapNotNull { a ->
+                    val label = a.text().trim()
+                    if (!passesQualityFilter(label)) return@mapNotNull null
                     val decoded = decodeAnchor(a)
                     if (decoded.isBlank()) null
-                    else """{"q":"${a.text().trim()}","u":"$decoded"}"""
+                    else """{"q":"$label","u":"$decoded"}"""
                 }
                 if (links.isEmpty()) return@mapNotNull null
 
@@ -379,8 +484,10 @@ class MovieLinkBDProvider : MainAPI() {
 
         // ── Movie: keep decoded download anchors for loadLinks ───────────
         val encoded = downloadAnchors.mapNotNull { a ->
+            val label = a.text().trim()
+            if (!passesQualityFilter(label)) return@mapNotNull null
             val decoded = decodeAnchor(a)
-            if (decoded.isBlank()) null else """{"q":"${a.text().trim()}","u":"$decoded"}"""
+            if (decoded.isBlank()) null else """{"q":"$label","u":"$decoded"}"""
         }
 
         return newMovieLoadResponse(title, url, TvType.Movie, "mlbd|movie|${encoded.joinToString(";")}") {
@@ -406,25 +513,39 @@ class MovieLinkBDProvider : MainAPI() {
         if (linksPart.isBlank()) return false
 
         val entries = Regex("""\{"q":"([^"]*)","u":"([^"]*)"}""").findAll(linksPart)
+
         for (entry in entries) {
             val qualityLabel = entry.groupValues[1]
             val decodedPath = entry.groupValues[2].replace("\\/", "/")
             if (decodedPath.isBlank()) continue
 
-            val finalUrl = resolveFile(decodedPath)?.takeIf { it.isNotBlank() } ?: continue
-            val quality = Regex("""(\d{3,4})p""").find(qualityLabel)?.groupValues?.get(1)?.toIntOrNull() ?: 720
+            // ── 720p / 1080p+ only ──────────────────────────────────────
+            if (!passesQualityFilter(qualityLabel)) continue
+
+            val resolved = resolveFile(decodedPath) ?: continue
+
+            // Season-pack zips are not playable by ExoPlayer — skip them.
+            if (resolved.isZip) continue
+
+            val quality = qualityOf(qualityLabel) ?: 720
+            val ext = resolved.url.substringBefore('?').substringAfterLast('.', "mkv")
+            val kind = if (resolved.url.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
 
             newExtractorLink(
                 source = this.name,
                 name = "$name [$qualityLabel]",
-                url = finalUrl,
-                type = if (finalUrl.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO,
+                url = resolved.url,
+                type = kind,
             ) {
                 this.referer = "${mainUrl.trimEnd('/')}/"
                 this.quality = quality
-                this.headers = mapOf("User-Agent" to USER_AGENT)
+                this.headers = mapOf(
+                    "User-Agent" to USER_AGENT,
+                    "Referer" to "${mainUrl.trimEnd('/')}/",
+                )
             }
             found = true
+            if (ext.isNotBlank()) Unit // keep ext for potential debugging
         }
         return found
     }
