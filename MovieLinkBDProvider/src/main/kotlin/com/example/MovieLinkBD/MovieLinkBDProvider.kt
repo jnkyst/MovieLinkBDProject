@@ -505,6 +505,22 @@ class MovieLinkBDProvider : MainAPI() {
 
     // ── 3) Details page ──────────────────────────────────────────────────
 
+    /**
+     * "S02 [Ep 01-79 Added]" — describes what the post contains.
+     * Gaps are reported rather than hidden: the site simply has no such episode.
+     */
+    private fun episodeSpan(ranges: List<Pair<Int, Int>>): String {
+        if (ranges.isEmpty()) return ""
+        val nums = ranges.flatMap { (lo, hi) -> (lo..hi).toList() }.distinct().sorted()
+        val lo = nums.first()
+        val hi = nums.last()
+        val missing = (lo..hi).filter { it !in nums }
+        val span = if (hi > lo) "[Ep %02d-%02d Added]".format(lo, hi)
+                   else "[Ep %02d Added]".format(lo)
+        return if (missing.isEmpty()) span
+               else "$span (Ep ${missing.joinToString(", ")} not on site)"
+    }
+
     private fun parseYear(text: String): Int? =
         Regex("""\((19|20)\d{2}\)""").find(text)?.value?.trim('(', ')')?.toIntOrNull()
             ?: Regex("""\b(19|20)\d{2}\b""").find(text)?.value?.toIntOrNull()
@@ -517,9 +533,18 @@ class MovieLinkBDProvider : MainAPI() {
         val doc = try { getDoc(url) } catch (e: Exception) { return null }
         val html = doc.outerHtml()
 
+        // USER RULE: clean title only, e.g. "Indian Game Show (2026)".
+        // <h1> is already the clean form; og:title carries " Hindi Download |
+        // MovieLinkBD" and is only a fallback with that suffix stripped.
         val h1 = doc.selectFirst("h1")?.text()?.trim()
-        val ogTitle = meta(html, "og:title")?.substringBefore(" Download")?.trim()
-        val title = h1?.takeIf { it.isNotBlank() } ?: ogTitle ?: return null
+        val ogTitle = meta(html, "og:title")
+            ?.substringBefore(" Download")
+            ?.replace(Regex("""\s+Full HD\s*""", RegexOption.IGNORE_CASE), " ")
+            ?.trim()
+        val title = h1?.takeIf { it.isNotBlank() }
+            ?: ogTitle?.takeIf { it.isNotBlank() }
+            ?: return null
+        Log.i(TAG, "load: title=$title")
 
         val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")?.takeIf { it.isNotBlank() }
             ?: doc.selectFirst("div.image-container img")?.let {
@@ -549,12 +574,19 @@ class MovieLinkBDProvider : MainAPI() {
             // listed newest-first on the page, and some cards carry no
             // data-season-number at all.
             //
-            // So: expand every card across start..end, merge duplicates (same
-            // run of quality anchors = same episode), then sort ascending.
-            data class Ep(val season: Int, val num: Int, val card: Element)
+            // Some series pages leave data-season-number empty on every card.
+            // The season is still present in the page title ("… S02 Hindi
+            // Download"), so parse it and use it as the fallback.
+            val titleSeason = Regex("""\bS(\d{1,2})\b""")
+                .find(html)?.groupValues?.get(1)?.toIntOrNull()
 
+            data class Ep(val season: Int, val lo: Int, val hi: Int, val card: Element)
+
+            // USER RULE: do NOT invent episode numbers the site doesn't have.
+            // A card covering 22..24 is ONE file containing three episodes, so
+            // it stays a single entry labelled "EP[22-24] Combine".
             val found = mutableListOf<Ep>()
-            val seen = mutableSetOf<String>()
+            val seenNumbers = mutableSetOf<Int>()
 
             episodeCards.forEach { card ->
                 val attrSeason = card.attr("data-season-number").toIntOrNull()
@@ -562,36 +594,32 @@ class MovieLinkBDProvider : MainAPI() {
                     ?: card.attr("data-range-start").toIntOrNull()
                     ?: return@forEach
                 val endNo = card.attr("data-range-end").toIntOrNull() ?: startNo
+                val lo = minOf(startNo, endNo)
+                val hi = maxOf(startNo, endNo)
 
-                // A card with no usable >=720p anchor is still worth keeping if
-                // it covers several episodes: expand it anyway, so the user sees
-                // that the episodes exist rather than a gap.
-                val usable = card.select("a[data-dl]").any { passesQualityFilter(it.text().trim()) }
+                val season = attrSeason ?: titleSeason ?: 1
 
-                val season = attrSeason
-                    ?: card.attr("data-range-start").toIntOrNull()?.let { 1 }
-                    ?: 1
+                // Two cards describing the same episode are the same episode.
+                if (!seenNumbers.add(lo * 10_000 + hi)) return@forEach
 
-                // Guard against absurd ranges (site typos).
-                val span = (endNo - startNo).coerceIn(0, 24)
-                for (n in startNo..(startNo + span)) {
-                    if (!usable && span == 0) continue          // single-ep card with nothing playable
-                    val key = "$season:$n"
-                    if (!seen.add(key)) continue                // duplicate card for same episode
-                    found.add(Ep(season, n, card))
-                }
+                found.add(Ep(season, lo, hi, card))
             }
 
             val episodes = found
-                .sortedWith(compareBy({ it.season }, { it.num }))   // ASCENDING
+                .sortedWith(compareBy({ it.season }, { it.lo }))   // ASCENDING
                 .map { ep ->
-                    val label = "S${"%02d".format(ep.season)} • Episode ${ep.num}"
+                    // "EP[22-24] Combine" for a packed card, otherwise "Episode 7"
+                    val label = if (ep.hi > ep.lo) {
+                        "EP[${ep.lo}-${ep.hi}] Combine"
+                    } else {
+                        "Episode ${ep.lo}"
+                    }
                     newEpisode(
-                        url = "mlbd|$url|${ep.season}|${ep.num}",
+                        url = "mlbd|$url|${ep.season}|${ep.lo}",
                         initializer = {
                             this.name = label
                             this.season = ep.season
-                            this.episode = ep.num
+                            this.episode = ep.lo
                             this.posterUrl = poster
                         },
                         // MUST be false: otherwise fixUrl() prefixes mainUrl and the
@@ -601,9 +629,16 @@ class MovieLinkBDProvider : MainAPI() {
                 }
 
             if (episodes.isNotEmpty()) {
+                // USER RULE: the landing page states which episodes the post has,
+                // e.g. "S02 [Ep 01-79 Added]". It goes first in the description.
+                val span = episodeSpan(found.map { it.lo to it.hi })
+                val seasonNo = found.minOf { it.season }
+                val header = "S%02d %s".format(seasonNo, span)
+                val desc = if (plot.isNullOrBlank()) header else "$header\n\n$plot"
+
                 return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
                     this.posterUrl = poster
-                    this.plot = plot
+                    this.plot = desc
                     this.year = year
                     this.addScore(rating)
                 }
@@ -611,9 +646,23 @@ class MovieLinkBDProvider : MainAPI() {
         }
 
         // ── Movie: same policy — store the page url, re-resolve at play time ──
+        // USER RULE (movies): state what the post contains, same idea as series.
+        val movieQualities = downloadAnchors
+            .map { it.text().trim() }
+            .filter { passesQualityFilter(it) }
+            .mapNotNull { Regex("""(\d{3,4})\s*p""", RegexOption.IGNORE_CASE).find(it)?.value }
+            .distinct()
+            .sortedBy { it.removeSuffix("p").trim().toIntOrNull() ?: 0 }
+        val movieHeader = if (movieQualities.isNotEmpty())
+            "[${movieQualities.joinToString(", ")} Available]"
+        else ""
+        val movieDesc = if (plot.isNullOrBlank()) movieHeader
+                        else if (movieHeader.isBlank()) plot
+                        else "$movieHeader\n\n$plot"
+
         return newMovieLoadResponse(title, url, TvType.Movie, "mlbd|movie|$url") {
             this.posterUrl = poster
-            this.plot = plot
+            this.plot = movieDesc
             this.year = year
             this.addScore(rating)
         }
