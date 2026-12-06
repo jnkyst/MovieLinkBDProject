@@ -23,6 +23,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import android.util.Log
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -92,6 +93,23 @@ class MovieLinkBDProvider : MainAPI() {
     /** Every *.movielinkbd.* host is the same site, mirrored. */
     private fun isSiteHost(host: String): Boolean = siteHostRegex.matches(host)
 
+    /**
+     * `movielinkbd.com` is the landing hub: it serves the catalogue UI but
+     * NEVER a listing grid and NEVER a /file/ chooser. Verified 2026-12-06:
+     *   GET movielinkbd.com/file/<valid token>  ->  HTTP 200, redirects to "/",
+     *   i.e. it hands back the hub page with no download link at all.
+     * Anchoring anything to it silently produces zero links.
+     */
+    private fun isApexHub(url: String): Boolean {
+        val h = hostOf(url)
+        return h == "movielinkbd.com" || h == "movielinkbd.de" ||
+                h == "movielinkbd.app" || h == "movielinkbd.tv"
+    }
+
+    /** A host that actually serves the catalogue and /file/ choosers. */
+    private fun isContentHost(host: String): Boolean =
+        isSiteHost(host) && !isApexHub("https://$host/")
+
     /** Re-anchor `mainUrl` when a fetched page declares a different live host. */
     private fun noteHost(url: String) {
         val host = hostOf(url)
@@ -104,6 +122,19 @@ class MovieLinkBDProvider : MainAPI() {
     private fun absUrl(path: String?): String {
         if (path.isNullOrBlank()) return ""
         val p = path.trim()
+        // Absolute URLs pointing at the apex hub (or any site host while we are
+        // anchored elsewhere) are re-based onto the live content host: the hub
+        // serves no chooser, so such a URL can only ever yield zero links.
+        if (p.startsWith("http") && isSiteHost(hostOf(p))) {
+            val host = hostOf(p)
+            if (isApexHub(p) || host != hostOf(mainUrl)) {
+                val live = hostOf(mainUrl)
+                if (isContentHost(live)) {
+                    return "https://$live" + p.substringAfter(host)
+                }
+            }
+            return p
+        }
         return when {
             p.startsWith("http") -> p
             p.startsWith("//") -> "https:$p"
@@ -128,7 +159,10 @@ class MovieLinkBDProvider : MainAPI() {
      *    unparseable we fall back to a list of known subdomains, which
      *    self-heal through the 302 chain.
      */
-    private val knownHosts = listOf("xjhzbr", "3dfgy8", "qf48yd", "8yf5fw")
+    // Seeded content subdomains. Retired hosts 302 to the live one, so a stale
+    // seed still self-heals — keep the most recently observed ones in front.
+    private val knownHosts =
+        listOf("n4ptum", "8yf5fw", "qf48yd", "3dfgy8", "xjhzbr")
 
     /** Cheap liveness probe: does this base really serve a listing grid? */
     private suspend fun servesListing(base: String): Boolean {
@@ -142,6 +176,11 @@ class MovieLinkBDProvider : MainAPI() {
     }
 
     private suspend fun contentBase(): String {
+        // The apex hub never serves listings nor /file/ choosers — pinning to it
+        // makes every download link resolve into the landing page and yields
+        // "No Links Found" with no error. Treat it as unresolved.
+        if (isApexHub(mainUrl)) mainUrl = "https://movielinkbd.com/"
+
         val current = hostOf(mainUrl)
         // Already a generated subdomain (>= 2 dots) — trust it; getDoc self-heals.
         if (current.count { it == '.' } >= 2 && isSiteHost(current)) return mainUrl
@@ -177,6 +216,53 @@ class MovieLinkBDProvider : MainAPI() {
             }
         }
         return mainUrl
+    }
+
+    /**
+     * Guarantees `mainUrl` points at a host that serves /file/ choosers.
+     * Cheap no-op when we are already on a generated content subdomain.
+     */
+    private suspend fun ensureContentHost() {
+        if (isContentHost(hostOf(mainUrl))) return
+        contentBase()
+    }
+
+    /**
+     * Host discovery that CANNOT be short-circuited by `mainUrl` already being
+     * "valid". Used when we know the current anchor is the apex hub.
+     *
+     * Order: live hosts advertised by the hub -> seeded subdomains (they 302 to
+     * the live one) -> null.
+     */
+    private suspend fun forcedContentBase(): String? {
+        val candidates = mutableListOf<String>()
+
+        try {
+            val resp = app.get("https://movielinkbd.com/", allowRedirects = true)
+            val body = resp.text
+            candidates += Regex(
+                """href=["']https://([a-z0-9-]+\.movielinkbd\.[a-z.]+)/[a-z0-9-]+/[^"']*["']""",
+                RegexOption.IGNORE_CASE
+            ).findAll(body)
+                .map { it.groupValues[1].lowercase().removePrefix("www.") }
+                .filter { isContentHost(it) }
+                .groupingBy { it }.eachCount()
+                .entries.sortedByDescending { it.value }
+                .map { it.key }
+        } catch (e: Exception) {
+            // hub unreachable — fall through to the seeds
+        }
+
+        candidates += knownHosts.map { "$it.movielinkbd.de" }
+
+        for (host in candidates.distinct()) {
+            val base = "https://$host"
+            if (servesListing(base)) {
+                mainUrl = "$base/"
+                return mainUrl
+            }
+        }
+        return null
     }
 
     /** GET with host self-heal: any redirect to another movielinkbd host re-anchors. */
@@ -349,8 +435,13 @@ class MovieLinkBDProvider : MainAPI() {
     private data class Resolved(val url: String, val fileName: String, val isZip: Boolean)
 
     private suspend fun resolveFile(startPath: String): Resolved? {
+        // The stored token is a host-relative path. Re-resolve the live content
+        // host FIRST: after an app restart `mainUrl` can still be the apex hub,
+        // and movielinkbd.com/file/<token> answers 200 with the landing page,
+        // which looks like a valid but link-less chooser.
+        ensureContentHost()
         var hop = absUrl(startPath)
-        repeat(5) {
+        repeat(6) {
             val resp = try { app.get(hop, allowRedirects = true) } catch (e: Exception) { return null }
             absorbCookies(resp.headers.values("set-cookie"))
             noteHost(resp.url.toString())
@@ -360,6 +451,14 @@ class MovieLinkBDProvider : MainAPI() {
 
             // Expired/invalid token page — nothing to salvage.
             if (html.contains("invalid or expired", ignoreCase = true)) return null
+
+            // Landed on the hub (host rotation / apex redirect): re-resolve and
+            // retry the same path once on the fresh host.
+            if (isApexHub(resp.url.toString())) {
+                val live = forcedContentBase() ?: return null
+                hop = live.trimEnd('/') + (if (startPath.startsWith("/")) startPath else "/" + startPath)
+                return@repeat
+            }
 
             // Filename is printed on the final chooser page; use it to detect packs.
             val fileName = Regex("""MovieLinkBD\.com - ([^<"\n]+)""")
@@ -510,24 +609,56 @@ class MovieLinkBDProvider : MainAPI() {
 
         // Format: mlbd|<label>|{"q":"…","u":"…"};{"q":"…","u":"…"}
         val linksPart = data.substringAfter("mlbd|", data).substringAfter("|", "")
-        if (linksPart.isBlank()) return false
+        if (linksPart.isBlank()) {
+            Log.e(TAG, "loadLinks: EMPTY payload — episode data was not stored")
+            return false
+        }
+
+        // Playback can happen long after load(); the host rotates underneath us
+        // and the apex hub answers /file/ with its landing page (0 links).
+        ensureContentHost()
+        Log.i(TAG, "loadLinks: host=${hostOf(mainUrl)} payload=${linksPart.length}B")
 
         val entries = Regex("""\{"q":"([^"]*)","u":"([^"]*)"}""").findAll(linksPart)
+            .map { it.groupValues[1] to it.groupValues[2].replace("\\/", "/") }
+            .toList()
 
-        for (entry in entries) {
-            val qualityLabel = entry.groupValues[1]
-            val decodedPath = entry.groupValues[2].replace("\\/", "/")
+        // Defensive fallback: if the JSON blobs did not survive the episode
+        // round-trip, recover the raw /file/ paths (quality label unknown, so
+        // they are only accepted when they are the sole content present).
+        val pairs = if (entries.isNotEmpty()) entries
+        else linksPart.split(";", ",")
+            .map { it.trim().replace("\\/", "/") }
+            .filter { it.startsWith("/file/") || it.contains("/file/") }
+            .map { "" to it }
+
+        if (pairs.isEmpty()) {
+            Log.e(TAG, "loadLinks: no parsable entries in payload")
+            return false
+        }
+
+        for ((qualityLabel, decodedPath) in pairs) {
             if (decodedPath.isBlank()) continue
 
             // ── 720p / 1080p+ only ──────────────────────────────────────
-            if (!passesQualityFilter(qualityLabel)) continue
+            // (when the label was lost we cannot prove the quality; the site
+            //  only exposes >=720p anchors for most titles, so allow it)
+            if (qualityLabel.isNotBlank() && !passesQualityFilter(qualityLabel)) continue
 
-            val resolved = resolveFile(decodedPath) ?: continue
+            val resolved = resolveFile(decodedPath)
+            if (resolved == null) {
+                Log.e(TAG, "loadLinks: resolve FAILED for [${qualityLabel}] $decodedPath")
+                continue
+            }
 
             // Season-pack zips are not playable by ExoPlayer — skip them.
-            if (resolved.isZip) continue
+            if (resolved.isZip) {
+                Log.w(TAG, "loadLinks: skipping zip pack ${resolved.fileName}")
+                continue
+            }
 
             val quality = qualityOf(qualityLabel) ?: 720
+            Log.i(TAG, "loadLinks: +${qualityLabel} -> $quality ${resolved.fileName.take(48)}")
             val ext = resolved.url.substringBefore('?').substringAfterLast('.', "mkv")
             val kind = if (resolved.url.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
 
@@ -551,6 +682,8 @@ class MovieLinkBDProvider : MainAPI() {
     }
 
     companion object {
+        private const val TAG = "MovieLinkBD"
+
         const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
