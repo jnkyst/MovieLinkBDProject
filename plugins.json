@@ -1,42 +1,42 @@
 [
-    {
-        "iconUrl": "https://img.movielinkapp.com/img/movielinkbd.webp",
-        "apiVersion": 1,
-        "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-        "fileSize": 706819,
-        "status": 1,
-        "language": "hi",
-        "authors": [
-            "jnkyst"
-        ],
-        "tvTypes": [
-            "Movie",
-            "TvSeries"
-        ],
-        "version": 9,
-        "internalName": "MovieLinkBDProvider",
-        "description": "Movies & web series from MovieLinkBD (Hindi / Bollywood / dual-audio)",
-        "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/MovieLinkBDProvider.cs3",
-        "name": "MovieLinkBD"
-    },
-    {
-        "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
-        "apiVersion": 1,
-        "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-        "fileSize": 698595,
-        "status": 1,
-        "language": "hi",
-        "authors": [
-            "jnkyst"
-        ],
-        "tvTypes": [
-            "Movie",
-            "TvSeries"
-        ],
-        "version": 2,
-        "internalName": "Hdhub4u",
-        "description": "Movies, web series and episodes from HDHub4u (Bollywood / Hollywood / Hindi Dubbed), 720p and above",
-        "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u.cs3",
-        "name": "HDHub4u"
-    }
+  {
+    "iconUrl": "https://img.movielinkapp.com/img/movielinkbd.webp",
+    "apiVersion": 1,
+    "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
+    "fileSize": 706819,
+    "status": 1,
+    "language": "hi",
+    "authors": [
+      "jnkyst"
+    ],
+    "tvTypes": [
+      "Movie",
+      "TvSeries"
+    ],
+    "version": 9,
+    "internalName": "MovieLinkBDProvider",
+    "description": "Movies & web series from MovieLinkBD (Hindi / Bollywood / dual-audio)",
+    "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/MovieLinkBDProvider.cs3",
+    "name": "MovieLinkBD"
+  },
+  {
+    "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
+    "apiVersion": 1,
+    "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
+    "fileSize": 702920,
+    "status": 1,
+    "language": "hi",
+    "authors": [
+      "jnkyst"
+    ],
+    "tvTypes": [
+      "Movie",
+      "TvSeries"
+    ],
+    "version": 5,
+    "internalName": "Hdhub4u",
+    "description": "Movies, web series and episodes from HDHub4u (Bollywood / Hollywood / Hindi Dubbed), 720p and above | v5: resolves the live mirror from hdhub4u.hot at runtime",
+    "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u.cs3",
+    "name": "HDHub4u"
+  }
 ]
