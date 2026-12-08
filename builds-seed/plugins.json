@@ -23,7 +23,7 @@
     "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-    "fileSize": 707632,
+    "fileSize": 710015,
     "status": 1,
     "language": "hi",
     "authors": [
@@ -33,9 +33,9 @@
       "Movie",
       "TvSeries"
     ],
-    "version": 6,
+    "version": 8,
     "internalName": "Hdhub4u",
-    "description": "HubDrive + HubCloud only (FSL > FSLv2 > Pixel). hdstream/play4u/vidaraa disabled. 707632 b",
+    "description": "v8: Hub link path. greenmotors -> hblinks -> hubcloud -> FSL/FSLv2/Pixel in that exact order, Pixel rewritten to /api/file. 710015 b",
     "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u.cs3",
     "name": "HDHub4u"
   }

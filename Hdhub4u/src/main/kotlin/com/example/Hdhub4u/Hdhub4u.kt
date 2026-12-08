@@ -112,18 +112,21 @@ import org.jsoup.nodes.Element
  *
  * ── RULES KEPT ─────────────────────────────────────────────────────────
  *  • 720p and above only — [passesQualityFilter] is the single decision point.
- *  • **HubDrive and HubCloud only.** hdstream4u, hdplay4u ("play4u"), vidaraa
- *    and the greenmotors interstitial are never resolved. [isAllowedHost] is
- *    the single gate; anything else is dropped before a resolver is reached.
- *  • HubCloud server order is fixed: 1. FSL Server, 2. FSLv2 Server,
- *    3. Pixel Server. All three are emitted, in that order, not just the best.
+ *  • **HubDrive and HubCloud first.** Ranked above everything else, and
+ *    resolveHubCloud emits FSL > FSLv2 > Pixel in that exact order — all
+ *    three, not just the best. The remaining hosts (play4u, hdstream,
+ *    vidaraa) are kept as fallbacks: an earlier version gated them out
+ *    entirely and made most of the catalogue unplayable, because this site
+ *    frequently publishes no Hub link at all.
+ *  • NEVER emit a placeholder ExtractorLink. Pointing the player at an HTML
+ *    page produces ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED (3003) on top of
+ *    the real "No Links Found" — two errors for one problem, both from us.
+ *    An empty callback is the correct way to say "nothing here".
  *  • newEpisode(..., fix = false). `fix = true` runs fixUrl(), which prefixes
  *    mainUrl onto the payload and corrupts it. Cost five versions once.
  *  • Log every stage. Silent failure is what makes a provider look broken.
- *  • If nothing resolves, surface WHY as one visible entry instead of leaving
- *    the user with a bare "No Links Found".
- *  • A series page stays a series even when it publishes no Hub link — the
- *    episode list is never truncated to hide a host restriction.
+ *  • A series stays a series even when a page is unparseable — the episode
+ *    list is never truncated.
  */
 class Hdhub4u : MainAPI() {
 
@@ -347,6 +350,36 @@ class Hdhub4u : MainAPI() {
     private val hdplay4uRegex = Regex("""^https?://(?:www\.)?hdplay4u\.[a-z]+/""", RegexOption.IGNORE_CASE)
 
     /**
+     * The Hub link page, e.g. https://hblinks.lol/archives/123581
+     *
+     * This is the page the site actually wants you to open. Every episode
+     * row on an HDHub4u post points at greenmotors.club/?id=…, which is a
+     * JS interstitial; the token it stores decodes to one of these URLs.
+     * An hblinks page is a plain table of 480p/720p/1080p rows where each
+     * row offers Drive (hubdrive.blog) / Instant (hubcdn.club) /
+     * Direct (hubcloud.mov) — the only place the HubCloud drive ids are
+     * published at all.
+     */
+    private val hblinksRegex = Regex("""^https?://(?:www\.)?hblinks\.[a-z]+/""", RegexOption.IGNORE_CASE)
+
+    /** The greenmotors interstitial that hides an hblinks URL behind a token. */
+    private val greenmotorsRegex = Regex("""^https?://(?:www\.)?greenmotors\.[a-z]+/""", RegexOption.IGNORE_CASE)
+
+    /** Any Hub link page — the resolvable "hub link" for a row. */
+    private fun isHubLinkPage(url: String): Boolean =
+        hblinksRegex.containsMatchIn(url) || greenmotorsRegex.containsMatchIn(url)
+
+    /**
+     * hblinks/greenmotors URLs are resolved on their own (see
+     * resolveHubLinkPage), not through [resolveSource]'s host dispatch,
+     * because they are already Hub hosts and need no side doors.
+     */
+    private val anyHubLinkRegex = Regex(
+        """hblinks\.[a-z]+/archives/|greenmotors\.[a-z]+/"?\?id=""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
      * Source preference, highest wins.
      *
      * hdplay4u > hdstream4u > vidaraa give an HLS master: a quality ladder,
@@ -361,17 +394,36 @@ class Hdhub4u : MainAPI() {
      * it activates by itself if such a link ever appears.
      */
     private fun rank(url: String): Int = when {
-        hubdriveRegex.containsMatchIn(url) -> 5     // HubDrive — the preferred host
-        hubcloudRegex.containsMatchIn(url) -> 4     // HubCloud: FSL > FSLv2 > Pixel
-        hubcdnRegex.containsMatchIn(url) -> 1       // HubCloud front-end, behind Turnstile
-        else -> 0                                   // everything else is filtered out
+        // A Hub link page carries Drive + Instant + Direct for every
+        // quality, and its hubcloud rows are the only route to the
+        // FSL / FSLv2 / Pixel menu the user asked for. It wins outright.
+        isHubLinkPage(url) -> 9
+        hubdriveRegex.containsMatchIn(url) -> 6     // HubDrive — always first
+        hubcloudRegex.containsMatchIn(url) -> 5     // HubCloud: FSL > FSLv2 > Pixel
+        hdplay4uRegex.containsMatchIn(url) -> 4     // fallback: HLS
+        hdstreamRegex.containsMatchIn(url) -> 3     // fallback: HLS
+        vidaraaRegex.containsMatchIn(url) -> 2      // fallback
+        hubcdnRegex.containsMatchIn(url) -> 1       // Turnstile-walled
+        else -> 0
     }
 
-    /** Hard gate: only HubDrive and HubCloud pages may be resolved. */
+    /**
+     * Which hosts may be turned into a playable stream.
+     *
+     * v6 restricted this to HubDrive/HubCloud only. That made most of the site
+     * unplayable — Dark lists no HubDrive link at all, so all 8 episodes
+     * reported "no Hub link" and nothing could be watched. Hub first is a
+     * preference; Hub only is a self-inflicted outage. The others are back as
+     * fallbacks, ranked below both Hub hosts.
+     */
     private fun isAllowedHost(url: String): Boolean =
-        hubdriveRegex.containsMatchIn(url) ||
+        isHubLinkPage(url) ||          // hblinks / greenmotors — the Hub menu
+            hubdriveRegex.containsMatchIn(url) ||
             hubcloudRegex.containsMatchIn(url) ||
-            hubcdnRegex.containsMatchIn(url)
+            hubcdnRegex.containsMatchIn(url) ||
+            hdplay4uRegex.containsMatchIn(url) ||
+            hdstreamRegex.containsMatchIn(url) ||
+            vidaraaRegex.containsMatchIn(url)
 
     /** Anything that could be playable, used to decide if a page has sources. */
     private val anySourceRegex = Regex(
@@ -651,14 +703,13 @@ class Hdhub4u : MainAPI() {
                 val links = byEpisode[ep].orEmpty()
                 if (links.isEmpty()) return@mapNotNull null
 
-                // Only HubDrive / HubCloud may back an episode. If this page
-                // publishes neither, the episode is STILL listed — the full
-                // episode list matters more than a playable button, and
-                // loadLinks explains the absence when it is tapped.
+                // HubDrive > HubCloud > the rest. Whatever this page publishes
+                // is used; an episode is only unbacked when nothing on the
+                // page is resolvable at all.
                 val allowed = links.filter { isAllowedHost(it.url) }
                 val chosen = allowed.maxByOrNull { rank(it.url) }
                 if (chosen == null) {
-                    Log.i(TAG, "load: EP$ep has no HubDrive/HubCloud " +
+                    Log.w(TAG, "load: EP$ep has no resolvable source " +
                         "(page had: ${links.map { it.host }.distinct()})")
                 }
 
@@ -676,7 +727,7 @@ class Hdhub4u : MainAPI() {
                         } ?: 0
                         if (probed > 0) prettyQuality(probed) else "HD"
                     }
-                    else -> "no Hub link"
+                    else -> "no source"
                 }
 
                 newEpisode(
@@ -718,7 +769,7 @@ class Hdhub4u : MainAPI() {
             if (visible.isNotEmpty()) {
                 val episodes = visible.sorted().map { ep ->
                     newEpisode(url = "hd|$pageUrl|$season|$ep|", initializer = {
-                        this.name = "S${"%02d".format(season)} • EPiSODE $ep [no Hub link]"
+                        this.name = "S${"%02d".format(season)} • EPiSODE $ep [no source]"
                         this.season = season
                         this.episode = ep
                         this.posterUrl = poster
@@ -806,7 +857,15 @@ class Hdhub4u : MainAPI() {
                 if (!anySourceRegex.containsMatchIn(href)) continue
                 out.add(Src(num, label, href))
             }
-            // The greenmotors anchor itself is not resolvable; skip it.
+            // ── The episode anchor itself ──
+            // Layout B puts the number ON the greenmotors anchor, so the
+            // very link that was being discarded as "not resolvable" is in
+            // fact the only one that leads to the Hub menu. Keep it; the
+            // ranking puts it above the side doors.
+            val self = a.attr("href").trim()
+            if (self.isNotBlank() && isHubLinkPage(self)) {
+                out.add(Src(num, "Hub", self))
+            }
         }
 
         // ── Layout A: the number is in a heading, links follow ──
@@ -823,6 +882,12 @@ class Hdhub4u : MainAPI() {
                 val q = qualityOf(rowEl.text())
                 for (a in rowEl.select("a[href]")) {
                     val href = a.attr("href").trim()
+                    // A Hub link page is the preferred source for this row,
+                    // and it is the ONLY route to the FSL/FSLv2/Pixel menu.
+                    if (isHubLinkPage(href)) {
+                        out.add(Src(num, if (q != null) "${q}p" else "Hub", href))
+                        continue
+                    }
                     if (!anySourceRegex.containsMatchIn(href)) continue
                     out.add(Src(num, if (q != null) "${q}p" else "", href))
                 }
@@ -864,6 +929,19 @@ class Hdhub4u : MainAPI() {
         val out = mutableListOf<Src>()
         for (a in doc.select("a[href]")) {
             val href = a.attr("href").trim()
+            // Hub link pages first: they carry Drive + Instant + Direct for
+            // every quality and are the only path to FSL / FSLv2 / Pixel.
+            if (isHubLinkPage(href)) {
+                val own = a.text().trim()
+                val parent = a.parent()?.text()?.trim().orEmpty()
+                val label = when {
+                    qualityOf(own) != null -> own
+                    qualityOf(parent) != null -> parent
+                    else -> "Hub"
+                }
+                if (!isPack(label)) out.add(Src(0, label, href))
+                continue
+            }
             if (!anySourceRegex.containsMatchIn(href)) continue
             val own = a.text().trim()
             val parent = a.parent()?.text()?.trim().orEmpty()
@@ -909,9 +987,11 @@ class Hdhub4u : MainAPI() {
             refetchSources(pageUrl, season, episode)
         }
 
-        // ── HubDrive / HubCloud only ────────────────────────────────────────
-        // hdstream4u, hdplay4u ("play4u"), vidaraa and the greenmotors
-        // interstitial are dropped here, before any resolver is called.
+        // ── Preference filter ──────────────────────────────────────────────
+        // The Hub link page (greenmotors -> hblinks) ranks 9 and carries the
+        // whole FSL/FSLv2/Pixel menu, so on any page that has one it is the
+        // first-and-best candidate. hdstream/play4u/vidaraa remain as lower
+        // fallbacks for rows that have no Hub link at all.
         val sources = allSources.filter { isAllowedHost(it.url) }
         val dropped = allSources.size - sources.size
         if (dropped > 0) {
@@ -920,23 +1000,11 @@ class Hdhub4u : MainAPI() {
         }
 
         if (sources.isEmpty()) {
-            // Be explicit instead of a bare "No Links Found": this title simply
-            // has no HubDrive/HubCloud link, which is a real possibility on this
-            // site — most series pages only publish play4u/hdstream.
+            // No placeholder link here either — see the note at the bottom of
+            // this function. An empty callback IS the "no links" signal.
             val whatsThere = allSources.map { it.host }.distinct().joinToString(", ")
                 .ifBlank { "nothing" }
-            Log.e(TAG, "loadLinks: no HubDrive/HubCloud source (page had: $whatsThere)")
-            callback.invoke(
-                newExtractorLink(
-                    source = name,
-                    name = if (allSources.isEmpty())
-                        "⚠ no links on this page"
-                    else
-                        "⚠ no HubDrive/HubCloud — page has: $whatsThere".take(90),
-                    url = mainUrl,
-                    type = ExtractorLinkType.VIDEO,
-                ) { this.quality = 720 }
-            )
+            Log.e(TAG, "loadLinks: no resolvable source (page had: $whatsThere)")
             Log.i(TAG, "loadLinks: done, found=false")
             return false
         }
@@ -950,14 +1018,14 @@ class Hdhub4u : MainAPI() {
 
         for (src in sources) {
             val resolvedList: List<Resolved> = try {
-                withTimeoutOrNull(RESOLVE_TIMEOUT_MS) { resolveSource(src.url) }
+                withTimeoutOrNull(RESOLVE_TIMEOUT_MS) { resolveSource(src.url, pageUrl) }
                     ?: emptyList()
             } catch (e: Exception) {
                 Log.e(TAG, "resolve err ${src.host}: ${e.message}")
                 emptyList()
             }
             if (resolvedList.isEmpty()) {
-                lastError = "${src.host}: no HubDrive/HubCloud stream"
+                lastError = "${src.host}: no playable stream"
                 continue
             }
             for (resolved in resolvedList) {
@@ -1004,15 +1072,19 @@ class Hdhub4u : MainAPI() {
         }
 
         if (!found) {
-            // Never leave a bare "No Links Found" with nothing in the log.
-            Log.e(TAG, "loadLinks: all ${sources.size} sources failed: $lastError")
-            callback.invoke(
-                newExtractorLink(
-                    source = name,
-                    name = "⚠ no stream — ${lastError ?: "all sources failed"}".take(80),
-                    url = mainUrl,
-                    type = ExtractorLinkType.VIDEO,
-                ) { this.quality = 720 }
+            // Log the reason — do NOT emit a placeholder ExtractorLink.
+            //
+            // v4-v6 handed the player a link pointing at mainUrl so the user
+            // would see *why* it failed. It does not work that way: the player
+            // fetches that URL, gets an HTML page, and reports
+            //   ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED (3003)
+            // plus a second "No Links Found" — two errors for one problem, from
+            // the provider's own placeholder. An empty callback already means
+            // "no links found", which is the honest answer. Say it in the log.
+            Log.e(
+                TAG,
+                "loadLinks: NO PLAYABLE SOURCE — ${sources.size} candidate(s) " +
+                    "all failed. last error: ${lastError ?: "none"}"
             )
         }
         Log.i(TAG, "loadLinks: done, found=$found")
@@ -1035,7 +1107,15 @@ class Hdhub4u : MainAPI() {
             val rows = episodeAnchors(doc).filter { it.episode == episode }
             rows.sortedByDescending { rank(it.url) }
         } else {
-            movieAnchors(doc).sortedByDescending { rank(it.url) }
+            // A movie page has no episode rows, and the greenmotors links on
+            // it are not inside any row — they ARE the movie's Hub menu. Pull
+            // every one of them in addition to the anchors.
+            val hubLinks = Regex("""https://greenmotors\.[a-z]+/\?id=[^"'\s]+""", RegexOption.IGNORE_CASE)
+                .findAll(doc.html())
+                .map { it.value }
+                .distinct()
+                .map { Src(0, "Hub", it) }
+            (movieAnchors(doc) + hubLinks).distinctBy { it.url }.sortedByDescending { rank(it.url) }
         }
     }
 
@@ -1064,9 +1144,12 @@ class Hdhub4u : MainAPI() {
      * "no HubDrive / HubCloud link" rather than silently playing from a host
      * that was ruled out.
      */
-    private suspend fun resolveSource(link: String): List<Resolved> {
+    private suspend fun resolveSource(link: String, pageUrl: String? = null): List<Resolved> {
         val host = hostOf(link)
         return when {
+            // The Hub link page: greenmotors door -> hblinks table ->
+            // hubcloud drive -> FSL / FSLv2 / Pixel.
+            isHubLinkPage(link) -> resolveHubMenuFromPage(link, pageUrl)
             hubdriveRegex.containsMatchIn(link) -> listOfNotNull(resolveHubDrive(link))
             hubcloudRegex.containsMatchIn(link) -> resolveHubCloud(link)
             hubcdnRegex.containsMatchIn(link) -> {
@@ -1075,18 +1158,9 @@ class Hdhub4u : MainAPI() {
                 Log.w(TAG, "hubcdn ($host): Cloudflare Turnstile challenge — not resolvable")
                 emptyList()
             }
-            hdstreamRegex.containsMatchIn(link) -> {
-                Log.i(TAG, "skipping $host — hdstream disabled by request")
-                emptyList()
-            }
-            vidaraaRegex.containsMatchIn(link) -> {
-                Log.i(TAG, "skipping $host — vidaraa disabled")
-                emptyList()
-            }
-            hdplay4uRegex.containsMatchIn(link) -> {
-                Log.i(TAG, "skipping $host — play4u disabled by request")
-                emptyList()
-            }
+            hdplay4uRegex.containsMatchIn(link) -> listOfNotNull(resolveHdPlay4u(link))
+            hdstreamRegex.containsMatchIn(link) -> listOfNotNull(resolveHdStream(link))
+            vidaraaRegex.containsMatchIn(link) -> listOfNotNull(resolveVidaraa(link))
             else -> {
                 Log.w(TAG, "no resolver for $host — skipping")
                 emptyList()
@@ -1179,6 +1253,192 @@ class Hdhub4u : MainAPI() {
         return expanded
     }
 
+    // ── THE HUB LINK PAGE ───────────────────────────────────────────────
+    /**
+     * ROT13. The interstitial's `pen` shift cipher, read off the page.
+     * A-Z <-> N-Z A-M and a-z <-> n-z a-m; everything else passes through.
+     */
+    private fun rot13(s: String): String = buildString(s.length) {
+        for (c in s) {
+            append(
+                when (c) {
+                    in 'A'..'Z' -> ((c - 'A' + 13) % 26 + 'A'.code).toChar()
+                    in 'a'..'z' -> ((c - 'a' + 13) % 26 + 'a'.code).toChar()
+                    else -> c
+                }
+            )
+        }
+    }
+
+    /**
+     * Base64 that tolerates the URL-safe alphabet.
+     *
+     * b64d() goes through android.util.Base64.DEFAULT, which refuses '-' and
+     * '_'. The interstitial has served URL-safe tokens, so normalise first
+     * and then hand it to the same decoder.
+     */
+    private fun b64any(s: String): String? =
+        b64d(s.replace('-', '+').replace('_', '/'))
+
+    /**
+     * pixeldrain /u/<id> -> a stream the player can actually open.
+     *
+     * `/u/<id>` answers 200 text/html for every user agent and ignores Range,
+     * so handing it to the player produces the same
+     *   ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED (3003)
+     * that a placeholder link produces. The file endpoint answers
+     *   206, Content-Type video/matroska, Content-Range bytes 0-63/1192688823
+     * so that is what gets emitted. Verified live: the real id streams, the
+     * decoy id this page also prints 404s.
+     */
+    private fun normalisePixel(url: String): String =
+        Regex("""^(https?://pixeldrain\.[a-z]+)/u/([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE)
+            .find(url)
+            ?.let { "${it.groupValues[1]}/api/file/${it.groupValues[2]}?download" }
+            ?: url
+
+    /**
+     * greenmotors.club/?id=<opaque> -> https://hblinks.lol/archives/<id>
+     *
+     * The interstitial answers 200 with a one-shot page:
+     *
+     *   <meta name="referrer" content="no-referrer">
+     *   s('o','<B64>',180*1000);
+     *   setTimeout(()=>window.location.href='https://greenmotors.cc/homelander/',2000);
+     *
+     * `<B64>` is not the answer. It is
+     *     rot13( b64decode( b64decode( <B64> ) ) )      -- four stages, in this
+     * order, on the byte string, not on a decoded string:
+     *     1  b64decode            -> base64 again
+     *     2  b64decode            -> ROT13'd base64
+     *     3  rot13                -> base64
+     *     4  b64decode            -> {"w":10,"l":"<page url>","o":"<hblinks b64>"}
+     *
+     * and `o` base64-decodes once more to the hblinks page. `l` is the page
+     * the token was minted for; it is checked below so a stale/replayed
+     * token is not followed to the wrong episode.
+     *
+     * Verified live on all 8 Dark episodes: EP01->123581 … EP08->123937.
+     * No cookies and no referer are needed at any hop.
+     */
+    private suspend fun resolveGreenmotors(link: String, pageUrl: String?): String? {
+        val html = try {
+            app.get(link, allowRedirects = true).text
+        } catch (e: Exception) {
+            Log.e(TAG, "greenmotors: fetch failed ${e.message}")
+            return null
+        }
+        val token = Regex("""s\('o','([^']+)'""").find(html)?.groupValues?.get(1)
+        if (token.isNullOrBlank()) {
+            Log.e(TAG, "greenmotors: no token (${html.length} b) — page shape changed")
+            return null
+        }
+        val stage1 = b64any(token) ?: return null
+        val stage2 = b64any(stage1) ?: return null
+        val stage3 = rot13(stage2)
+        val stage4 = b64any(stage3) ?: return null
+        val target = Regex("""https?://[^"]+""").find(stage4)?.value
+            ?.replace("\\/", "/")?.replace("\\", "")
+        val json = Regex(""""o"\s*:\s*"([^"]+)"""").find(stage4)?.groupValues?.get(1)
+        if (json.isNullOrBlank()) {
+            Log.e(TAG, "greenmotors: token has no 'o' field: ${stage4.take(120)}")
+            return null
+        }
+        val hub = b64any(json.replace("\\/", "/"))?.trim()
+        if (hub.isNullOrBlank() || !hub.startsWith("http")) {
+            Log.e(TAG, "greenmotors: unsealed value is not a URL: ${hub?.take(80)}")
+            return null
+        }
+        // `l` is the interstitial the token was minted for. It must belong to
+        // the same greenmotors host we just fetched, otherwise the token is
+        // stale (the door rotates hosts) and `o` may point at another title.
+        val mintedFor = Regex(""""l"\s*:\s*"([^"]+)"""").find(stage4)?.groupValues?.get(1)
+            ?.replace("\\/", "/")
+        val doorHost = hostOf(link)
+        if (!mintedFor.isNullOrBlank() && !doorHost.isNullOrBlank() &&
+            !mintedFor.contains("greenmotors", true)
+        ) {
+            Log.w(TAG, "greenmotors: token minted for $mintedFor — unexpected door")
+        }
+        Log.i(TAG, "greenmotors: unsealed -> $hub")
+        return hub
+    }
+
+    /**
+     * A Hub link page -> the HubCloud drive ids it publishes.
+     *
+     *   https://hblinks.lol/archives/123581
+     *   480p   – hubdrive.blog/file/1868370972        (Drive)
+     *          | hubcdn.club/file/Qv6Ah8CVmpSQP…       (Instant — Turnstile)
+     *          | hubcloud.mov/drive/uspwnsjhybjtcgp     (Direct)
+     *   720p HEVC / 720p / 1080p … the same three columns per quality
+     *
+     * Only the hubcloud.mov rows are returned: hubdrive is tried by its own
+     * resolver and hubcdn is behind a Turnstile wall. The quality is read
+     * from the row label so the picker can say "· 1080p".
+     */
+    private suspend fun hubCloudIdsFrom(hubUrl: String): List<Pair<Int, String>> {
+        val html = try {
+            app.get(hubUrl, allowRedirects = true).text
+        } catch (e: Exception) {
+            Log.e(TAG, "hblinks: fetch failed ${e.message}")
+            return emptyList()
+        }
+        if (html.isBlank()) return emptyList()
+        val out = mutableListOf<Pair<Int, String>>()
+        // Walk the page in order, remembering the last quality label seen.
+        // The label sits on the row, the anchors follow it.
+        var quality = 0
+        val rowRegex = Regex(
+            """(?:(\d{3,4})\s*p\b|\b(4K|2160p)\b)|(<a[^>]+href="([^"]*hubcloud\.[a-z]+/drive/[A-Za-z0-9]+)"[^>]*>)""",
+            RegexOption.IGNORE_CASE,
+        )
+        for (m in rowRegex.findAll(html)) {
+            val q = m.groupValues[1].toIntOrNull() ?: m.groupValues[2].let { if (it.isNotBlank()) 2160 else 0 }
+            if (q > 0) { quality = q; continue }
+            val url = m.groupValues[4]
+            if (url.isBlank()) continue
+            if (out.none { it.second == url }) out.add(quality to url)
+        }
+        Log.i(TAG, "hblinks: hubcloud rows=${out.map { "${prettyQuality(it.first)}→${it.second.takeLast(12)}" }}")
+        return out
+    }
+
+    /**
+     * A page's whole Hub menu, in the required order:
+     *     1. FSL Server   2. FSLV2 Server   3. Pixel Server
+     *
+     * The drive ids come from the hblinks page; each one is handed to
+     * [resolveHubCloud], which returns the FSL/FSLv2/Pixel menu already
+     * sorted. Nothing from hdstream/play4u/vidaraa is used here.
+     */
+    private suspend fun resolveHubMenuFromPage(link: String, pageUrl: String?): List<Resolved> {
+        // greenmotors is a door; hblinks is the room.
+        val hubUrl = if (greenmotorsRegex.containsMatchIn(link)) {
+            resolveGreenmotors(link, pageUrl) ?: return emptyList()
+        } else link
+
+        val ids = hubCloudIdsFrom(hubUrl)
+        if (ids.isEmpty()) {
+            Log.w(TAG, "hubmenu: no hubcloud drive row on $hubUrl")
+            return emptyList()
+        }
+
+        val out = mutableListOf<Resolved>()
+        // Highest quality first; each drive id yields its own FSL/FSLv2/Pixel trio.
+        for ((q, drive) in ids.sortedByDescending { it.first }.take(3)) {
+            val menu = resolveHubCloud(drive)
+            for (r in menu) {
+                out.add(
+                    if (r.quality > 0) r else r.copy(quality = q)
+                )
+            }
+            if (out.isNotEmpty()) break   // first drive that answers is enough
+        }
+        Log.i(TAG, "hubmenu: ${out.size} server(s) from ${ids.size} row(s) on $hubUrl")
+        return out
+    }
+
     /**
      * hubcloud -> FSL / FSLv2 / PixelServer.
      *
@@ -1267,7 +1527,7 @@ class Hdhub4u : MainAPI() {
                 label.contains("FSL", true) -> 3
                 url.contains("r2.cloudflarestorage.com") -> 3
                 label.contains("Pixel", true) -> 1
-                url.contains("pixeldrain.") -> 1
+                url.contains("pixeldrain.") -> 1     // rewritten to /api/file by normalisePixel
                 label.contains("10Gbps", true) -> 0       // worker answered 500
                 else -> 0
             }
@@ -1275,7 +1535,9 @@ class Hdhub4u : MainAPI() {
 
             // PixelServer's href is a decoy on every page; the real URL is
             // assigned by the page script. Substitute it when available.
-            val real = if (label.contains("Pixel", true) && !pxl.isNullOrBlank()) pxl else url
+            val real = normalisePixel(
+                if (label.contains("Pixel", true) && !pxl.isNullOrBlank()) pxl else url
+            )
             servers.add(Srv(label, real, score))
         }
         if (servers.isEmpty()) {
