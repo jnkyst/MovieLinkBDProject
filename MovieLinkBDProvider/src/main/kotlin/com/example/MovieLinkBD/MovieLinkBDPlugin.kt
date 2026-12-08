@@ -12,6 +12,5 @@ import com.lagradost.cloudstream3.plugins.Plugin
 class MovieLinkBDPlugin : Plugin() {
     override fun load(context: Context) {
         registerMainAPI(MovieLinkBDProvider())
-        registerMainAPI(HDhub4uProvider())
     }
 }
