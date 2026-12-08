@@ -1,4 +1,4 @@
-// Build metadata for the SecondProvider plugin.
+// Build metadata for the Hdhub4u plugin.
 // Docs: https://recloudstream.github.io/csdocs/devs/using-plugin-template/
 
 version = 2
@@ -23,5 +23,5 @@ cloudstream {
 
 android {
     // MUST be unique per plugin. Do not reuse com.example.MovieLinkBD.
-    namespace = "com.example.SecondProvider"
+    namespace = "com.example.Hdhub4u"
 }

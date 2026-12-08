@@ -1,4 +1,4 @@
-package com.example.SecondProvider
+package com.example.Hdhub4u
 
 import android.util.Log
 import com.lagradost.cloudstream3.HomePageResponse
@@ -102,7 +102,7 @@ import org.jsoup.nodes.Element
  *  • Log every stage. Silent failure made MovieLinkBD look unfixable; one
  *    logcat capture found the real bug.
  */
-class SecondProvider : MainAPI() {
+class Hdhub4u : MainAPI() {
 
     // ── CONFIG ──────────────────────────────────────────────────────────
     /** Only line that needs changing when the mirror rotates. */
@@ -672,7 +672,7 @@ class SecondProvider : MainAPI() {
     }
 
     companion object {
-        private const val TAG = "SecondProvider"
+        private const val TAG = "Hdhub4u"
         private const val RESOLVE_TIMEOUT_MS = 20_000L
     }
 }
