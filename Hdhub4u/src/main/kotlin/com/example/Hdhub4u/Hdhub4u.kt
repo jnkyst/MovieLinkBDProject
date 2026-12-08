@@ -345,9 +345,6 @@ class Hdhub4u : MainAPI() {
     private val hubcloudRegex = Regex("""^https?://(?:www\.)?hubcloud\.[a-z]+/""", RegexOption.IGNORE_CASE)
     private val hubcdnRegex = Regex("""^https?://(?:www\.)?hubcdn\.[a-z]+/""", RegexOption.IGNORE_CASE)
     /** Kept only so these can be recognised and rejected with a clear log. */
-    private val hdstreamRegex = Regex("""^https?://(?:www\.)?hdstream[0-9a-z]*\.[a-z]+/""", RegexOption.IGNORE_CASE)
-    private val vidaraaRegex = Regex("""^https?://(?:www\.)?vidaraa\.[a-z]+/""", RegexOption.IGNORE_CASE)
-    private val hdplay4uRegex = Regex("""^https?://(?:www\.)?hdplay4u\.[a-z]+/""", RegexOption.IGNORE_CASE)
 
     /**
      * The Hub link page, e.g. https://hblinks.lol/archives/123581
@@ -398,38 +395,37 @@ class Hdhub4u : MainAPI() {
         // quality, and its hubcloud rows are the only route to the
         // FSL / FSLv2 / Pixel menu the user asked for. It wins outright.
         isHubLinkPage(url) -> 9
-        hubdriveRegex.containsMatchIn(url) -> 6     // HubDrive — always first
+        hubdriveRegex.containsMatchIn(url) -> 6     // Drive  — primary
         hubcloudRegex.containsMatchIn(url) -> 5     // HubCloud: FSL > FSLv2 > Pixel
-        hdplay4uRegex.containsMatchIn(url) -> 4     // fallback: HLS
-        hdstreamRegex.containsMatchIn(url) -> 3     // fallback: HLS
-        vidaraaRegex.containsMatchIn(url) -> 2      // fallback
         hubcdnRegex.containsMatchIn(url) -> 1       // Turnstile-walled
-        else -> 0
+        else -> 0                                   // hdstream/play4u/vidaraa: not used
     }
 
     /**
      * Which hosts may be turned into a playable stream.
      *
-     * v6 restricted this to HubDrive/HubCloud only. That made most of the site
-     * unplayable — Dark lists no HubDrive link at all, so all 8 episodes
-     * reported "no Hub link" and nothing could be watched. Hub first is a
-     * preference; Hub only is a self-inflicted outage. The others are back as
-     * fallbacks, ranked below both Hub hosts.
+     * USER RULE (v9): Drive links only. hdstream4u, hdplay4u and vidaraa are
+     * not used, not as fallbacks, not when a page has nothing else. Every
+     * post publishes a Drive route — either hubdrive.file anchors directly,
+     * or the greenmotors anchor whose hblinks table carries hubdrive.file
+     * rows (verified on 12 of 12 posts: Dark 0 direct + 8 greenmotors,
+     * Devil's Hour 14 direct + 3 greenmotors). So dropping the side doors
+     * costs no coverage.
      */
     private fun isAllowedHost(url: String): Boolean =
-        isHubLinkPage(url) ||          // hblinks / greenmotors — the Hub menu
+        isHubLinkPage(url) ||          // hblinks / greenmotors — the Drive route
             hubdriveRegex.containsMatchIn(url) ||
             hubcloudRegex.containsMatchIn(url) ||
-            hubcdnRegex.containsMatchIn(url) ||
-            hdplay4uRegex.containsMatchIn(url) ||
-            hdstreamRegex.containsMatchIn(url) ||
-            vidaraaRegex.containsMatchIn(url)
+            hubcdnRegex.containsMatchIn(url)
 
-    /** Anything that could be playable, used to decide if a page has sources. */
+    /** Anything that counts as a source when parsing a page. */
     private val anySourceRegex = Regex(
-        """hubdrive\.[a-z]+/file/|hdstream[0-9a-z]*\.[a-z]+/file/|hdplay4u\.[a-z]+/|vidaraa\.[a-z]+/|hubcloud\.[a-z]+/drive/|hubcdn\.[a-z]+/file/""",
+        """hubdrive\.[a-z]+/file/|hubcloud\.[a-z]+/drive/|hubcdn\.[a-z]+/file/|hblinks\.[a-z]+/archives/|greenmotors\.[a-z]+/\?id=""",
         RegexOption.IGNORE_CASE,
     )
+
+    /** 720p, 1080p and 2160p only — the qualities the user asked to keep. */
+    private val wantedQuality = setOf(720, 1080, 2160)
 
     // ── QUALITY ─────────────────────────────────────────────────────────
     private val qualityRegex = Regex("""(\d{3,4})\s*p""", RegexOption.IGNORE_CASE)
@@ -441,10 +437,78 @@ class Hdhub4u : MainAPI() {
         return null
     }
 
-    /** USER RULE: 720p and above only — single decision point. */
+    /** USER RULE: 720p, 1080p and 2160p only — single decision point. */
     private fun passesQualityFilter(label: String): Boolean {
         val q = qualityOf(label) ?: return false
-        return q >= 720
+        return q in wantedQuality
+    }
+
+    // ── FILENAME / SIZE ─────────────────────────────────────────────────
+
+    /**
+     * Quality read out of the real FILE NAME, not off the row label.
+     *
+     * The labels on the post lie. On Dark S01E01 the ninth hubdrive row is
+     * labelled "1080p –" and its file is actually
+     *   Dark S01E01 2160p NF WEB-DL SDR 10bit HEVC …
+     * at 8.17 GB. Trusting the label would file a 4K copy under 1080p and
+     * a 2.5 GB WEB-DL under the same bucket as a 0.87 GB one.
+     *
+     * `2160p` is tested before `1080p` because a name can carry both
+     * ("2160p … [1080p source]") and the higher one is the truth.
+     */
+    private fun qualityFromName(name: String): Int = when {
+        name.isBlank() -> 0
+        Regex("""\b2160p\b|\b4k\b""", RegexOption.IGNORE_CASE).containsMatchIn(name) -> 2160
+        Regex("""\b1080p\b""", RegexOption.IGNORE_CASE).containsMatchIn(name) -> 1080
+        Regex("""\b720p\b""", RegexOption.IGNORE_CASE).containsMatchIn(name) -> 720
+        Regex("""\b480p\b""", RegexOption.IGNORE_CASE).containsMatchIn(name) -> 480
+        else -> qualityOf(name) ?: 0
+    }
+
+    /**
+     * "1.2 GB" / "870 MB" / "1284107618".
+     *
+     * Sizes are reported at the precision of the source: the sites print one
+     * decimal, so 1.2 GB is shown as 1.2 GB rather than as a fake-precise
+     * 1.15 GB. Bytes are only formatted when no textual size was available.
+     */
+    private fun humanSize(text: String): String {
+        val t = text.trim()
+        if (t.isEmpty()) return ""
+        Regex("""([0-9]+(?:\.[0-9]+)?)\s*(TB|GB|MB|KB)""", RegexOption.IGNORE_CASE)
+            .find(t)
+            ?.let { m ->
+                val unit = m.groupValues[2].uppercase()
+                val v = m.groupValues[1]
+                return "$v $unit"
+            }
+        val bytes = t.takeWhile { it.isDigit() }.toLongOrNull() ?: return ""
+        if (bytes <= 0) return ""
+        return humanSize("${"%.2f".format(bytes / 1024.0 / 1024 / 1024)} GB")
+    }
+
+    private fun humanSize(bytes: Long): String =
+        if (bytes <= 0) "" else humanSize("${"%.2f".format(bytes / 1024.0 / 1024 / 1024)} GB")
+
+    /**
+     * The line the picker shows:  "1080p · 1.2 GB · FSL Server".
+     *
+     * ExtractorLink has no size field — `getVideoSize()` only does a HEAD
+     * request whose Content-Length is capped, and it is not serialised into
+     * the picker — so the size has to ride in `name`, which is what the user
+     * actually reads.
+     */
+    private fun linkTitle(quality: Int, size: String, server: String): String = buildString {
+        if (quality > 0) append(prettyQuality(quality))
+        if (size.isNotBlank()) {
+            if (isNotEmpty()) append(" · ")
+            append(size)
+        }
+        if (server.isNotBlank()) {
+            if (isNotEmpty()) append(" · ")
+            append(server)
+        }
     }
 
     private fun isPack(label: String): Boolean =
@@ -719,6 +783,12 @@ class Hdhub4u : MainAPI() {
                     .mapNotNull { qualityOf(it.label) }.distinct().sorted()
                 val tag = when {
                     quals.isNotEmpty() -> quals.joinToString("/") { prettyQuality(it) }
+                    // Never resolve just to fill in a label. A greenmotors row
+                    // costs 1 interstitial + 1 hblinks table + one POST per
+                    // Drive row (22 calls) to answer "which quality?" — doing
+                    // that for every episode of every post is why the list
+                    // crawled. A Hub link row means "Drive", and that is enough.
+                    chosen != null && isHubLinkPage(chosen.url) -> "Drive"
                     chosen != null -> {
                         val probed = withTimeoutOrNull(EPISODE_QUALITY_PROBE_MS) {
                             runCatching {
@@ -789,9 +859,12 @@ class Hdhub4u : MainAPI() {
         val anchors = movieAnchors(doc)
         val qualities = anchors.filter { passesQualityFilter(it.label) }
             .mapNotNull { qualityOf(it.label) }.distinct().sorted()
+        // Drive only: hdstream4u is not a source here, so it must not put
+        // "[Streaming Available]" in the plot either.
         val span = when {
             qualities.isNotEmpty() -> "[" + qualities.joinToString(", ") { prettyQuality(it) } + " Available]"
-            anchors.any { hdstreamRegex.containsMatchIn(it.url) } -> "[Streaming Available]"
+            anchors.any { isHubLinkPage(it.url) || hubdriveRegex.containsMatchIn(it.url) } ->
+                "[Drive Available]"
             else -> null
         }
         Log.i(TAG, "load: movie '${title.take(40)}' ${anchors.size} sources span=$span")
@@ -848,23 +921,22 @@ class Hdhub4u : MainAPI() {
         for (a in doc.select("a[href]")) {
             val m = epNumRegex.find(a.text()) ?: continue
             val num = m.groupValues[1].toIntOrNull() ?: continue
-            // Walk up to the row that holds the sibling sources.
+            // The episode anchor itself is the Drive route: on a post without
+            // hubdrive anchors this greenmotors link is the only way in.
+            val self = a.attr("href").trim()
+            if (self.isNotBlank() && isHubLinkPage(self)) {
+                out.add(Src(num, "Drive", self))
+            }
+            // Sibling WATCH/PLYR links are collected only so that a post whose
+            // Drive route is broken is reported honestly instead of silently
+            // showing nothing. They are dropped by isAllowedHost in v9.
             val row = a.parent()?.parent() ?: continue
             for (sib in row.select("a[href]")) {
                 val href = sib.attr("href").trim()
-                if (href.isBlank() || href == a.attr("href")) continue
-                val label = sib.text().trim()   // "WATCH-1" / "PLYR-2" — no quality
+                if (href.isBlank() || href == self) continue
+                val label = sib.text().trim()   // "WATCH-1" / "PLYR-2"
                 if (!anySourceRegex.containsMatchIn(href)) continue
                 out.add(Src(num, label, href))
-            }
-            // ── The episode anchor itself ──
-            // Layout B puts the number ON the greenmotors anchor, so the
-            // very link that was being discarded as "not resolvable" is in
-            // fact the only one that leads to the Hub menu. Keep it; the
-            // ranking puts it above the side doors.
-            val self = a.attr("href").trim()
-            if (self.isNotBlank() && isHubLinkPage(self)) {
-                out.add(Src(num, "Hub", self))
             }
         }
 
@@ -879,17 +951,25 @@ class Hdhub4u : MainAPI() {
             while (row != null && guard < 8) {
                 val rowEl = row
                 if (epNumRegex.containsMatchIn(rowEl.text())) break
-                val q = qualityOf(rowEl.text())
+                // The row's own text carries the descriptor and sometimes the
+                // size: "720p 10Bit HEVC [2.1GB]", "1080p WEB-DL PACK [17.9GB]".
+                val rowText = rowEl.text().replace(Regex("""\s+"""), " ").trim()
+                val q = qualityOf(rowText)
+                val rowSize = humanSize(rowText)
+                val rowLabel = buildString {
+                    if (q != null) append(prettyQuality(q))
+                    Regex("""(HEVC|10Bit|x264|WEB-DL|PACK|SDR|HDR)""", RegexOption.IGNORE_CASE)
+                        .find(rowText)?.let { append(" ").append(it.value.uppercase()) }
+                    if (rowSize.isNotBlank()) append(" [").append(rowSize).append("]")
+                }.trim().ifBlank { if (q != null) "${q}p" else "Drive" }
                 for (a in rowEl.select("a[href]")) {
                     val href = a.attr("href").trim()
-                    // A Hub link page is the preferred source for this row,
-                    // and it is the ONLY route to the FSL/FSLv2/Pixel menu.
                     if (isHubLinkPage(href)) {
-                        out.add(Src(num, if (q != null) "${q}p" else "Hub", href))
+                        out.add(Src(num, rowLabel, href))
                         continue
                     }
                     if (!anySourceRegex.containsMatchIn(href)) continue
-                    out.add(Src(num, if (q != null) "${q}p" else "", href))
+                    out.add(Src(num, rowLabel, href))
                 }
                 row = rowEl.nextElementSibling()
                 guard++
@@ -1015,26 +1095,39 @@ class Hdhub4u : MainAPI() {
         // One entry per distinct stream URL, so the picker shows every server
         // that actually works instead of collapsing to a single link.
         val emitted = mutableSetOf<String>()
+        // Emitted at the end, sorted, so the picker always reads
+        // 720p -> 1080p -> 2160p no matter which row answered first.
+        val pending = mutableListOf<Triple<Int, String, ExtractorLink>>()
 
-        for (src in sources) {
-            val resolvedList: List<Resolved> = try {
-                withTimeoutOrNull(RESOLVE_TIMEOUT_MS) { resolveSource(src.url, pageUrl) }
-                    ?: emptyList()
-            } catch (e: Exception) {
-                Log.e(TAG, "resolve err ${src.host}: ${e.message}")
-                emptyList()
-            }
+        // Each candidate is resolved concurrently: a greenmotors row fans out
+        // to one POST per Drive row, and doing those one after another is
+        // what made a 9-row episode take half a minute.
+        val resolvedPairs = coroutineScope {
+            sources.map { src ->
+                async {
+                    src to (try {
+                        withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
+                            resolveSource(src.url, pageUrl, src.label)
+                        } ?: emptyList()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "resolve err ${src.host}: ${e.message}")
+                        emptyList()
+                    })
+                }
+            }.awaitAll()
+        }
+
+        for ((src, resolvedList) in resolvedPairs) {
             if (resolvedList.isEmpty()) {
                 lastError = "${src.host}: no playable stream"
                 continue
             }
             for (resolved in resolvedList) {
-                val (url, kind, quality, subs, serverLabel) = resolved
                 // HubCloud hands back the whole server menu (FSL, FSLv2, Pixel),
                 // so emit the first entry under its own label and the rest after.
-                val menu = listOf(serverLabel to url) + resolved.extra
+                val menu = listOf(resolved.serverLabel to resolved.url) + resolved.extra
 
-                for ((label, subUrl) in subs) {
+                for ((label, subUrl) in resolved.subs) {
                     try {
                         subtitleCallback.invoke(SubtitleFile(label, subUrl))
                     } catch (e: Exception) {
@@ -1043,32 +1136,44 @@ class Hdhub4u : MainAPI() {
                 }
 
                 for ((srvLabel, srvUrl) in menu) {
-                    if (!emitted.add(srvUrl)) continue
-                    // Report what the stream actually is; never inflate. The
-                    // app's own >=720p filter hides sub-720 sources.
-                    val q = listOf(quality, src.quality).filter { it > 0 }.maxOrNull() ?: 0
-                    val hostTag = srvLabel.ifBlank { src.host }
-                    val label = buildString {
-                        append(name)
-                        append(" · ")
-                        append(hostTag)
-                        if (q > 0) append(" · ").append(prettyQuality(q))
+                    // The stream's own quality wins; the page label is only a
+                    // fallback, because the label is routinely wrong.
+                    val q = listOf(resolved.quality, qualityFromName(srvLabel))
+                        .filter { it > 0 }.maxOrNull()
+                        ?: src.quality
+                    // Only 720p / 1080p / 2160p, as asked.
+                    if (q !in wantedQuality) {
+                        Log.i(TAG, "loadLinks: skip ${if (q > 0) prettyQuality(q) else "unknown"} " +
+                            "(not 720/1080/2160) ${srvUrl.take(60)}")
+                        continue
                     }
-                    callback.invoke(
-                        newExtractorLink(
-                            source = name,
-                            name = label,
-                            url = srvUrl,
-                            type = kind,
-                        ) {
-                            this.quality = q
-                            this.referer = mainUrl
-                        }
+                    val server = srvLabel.substringAfter("Download ", "").trim()
+                        .trim('[', ']').ifBlank { src.host }
+                    if (!emitted.add("$q|$server|$srvUrl")) continue
+                    pending.add(
+                        Triple(
+                            q,
+                            linkTitle(q, resolved.size, server),
+                            newExtractorLink(
+                                source = name,
+                                name = linkTitle(q, resolved.size, server),
+                                url = srvUrl,
+                                type = resolved.type,
+                            ) {
+                                this.quality = q
+                                this.referer = mainUrl
+                            },
+                        )
                     )
-                    Log.i(TAG, "loadLinks: + ${prettyQuality(q)} via $hostTag ${srvUrl.take(70)}")
+                    Log.i(TAG, "loadLinks: + ${linkTitle(q, resolved.size, server)}  ${srvUrl.take(60)}")
                     found = true
                 }
             }
+        }
+
+        // ── ordered emit: 720p, 1080p, 2160p ──
+        for ((q, title, link) in pending.sortedBy { it.first }) {
+            callback.invoke(link)
         }
 
         if (!found) {
@@ -1110,11 +1215,15 @@ class Hdhub4u : MainAPI() {
             // A movie page has no episode rows, and the greenmotors links on
             // it are not inside any row — they ARE the movie's Hub menu. Pull
             // every one of them in addition to the anchors.
-            val hubLinks = Regex("""https://greenmotors\.[a-z]+/\?id=[^"'\s]+""", RegexOption.IGNORE_CASE)
-                .findAll(doc.html())
-                .map { it.value }
-                .distinct()
-                .map { Src(0, "Hub", it) }
+            // A movie page has no episode rows, so every Drive door on it is
+            // a source in its own right. Both hosts are collected: posts mix
+            // a direct hubdrive anchor for one quality with a greenmotors door
+            // for another (Clayface: 4 hubdrive + 2 greenmotors).
+            val hubLinks = Regex(
+                """https?://(?:greenmotors\.[a-z]+/\?id=|hblinks\.[a-z]+/archives/)[^"'\s<>]+""",
+                RegexOption.IGNORE_CASE,
+            ).findAll(doc.html()).map { it.value.trimEnd(')', ',', '.') }.distinct()
+                .map { Src(0, "Drive", it) }
             (movieAnchors(doc) + hubLinks).distinctBy { it.url }.sortedByDescending { rank(it.url) }
         }
     }
@@ -1133,6 +1242,7 @@ class Hdhub4u : MainAPI() {
         val subs: List<Pair<String, String>> = emptyList(),   // label to url
         val serverLabel: String = "",
         val extra: List<Pair<String, String>> = emptyList(),  // label to url
+        val size: String = "",                                // "1.2 GB" when known
     )
 
     /**
@@ -1144,12 +1254,17 @@ class Hdhub4u : MainAPI() {
      * "no HubDrive / HubCloud link" rather than silently playing from a host
      * that was ruled out.
      */
-    private suspend fun resolveSource(link: String, pageUrl: String? = null): List<Resolved> {
+    private suspend fun resolveSource(
+        link: String,
+        pageUrl: String? = null,
+        pageLabel: String = "",
+    ): List<Resolved> {
         val host = hostOf(link)
         return when {
             // The Hub link page: greenmotors door -> hblinks table ->
-            // hubcloud drive -> FSL / FSLv2 / Pixel.
-            isHubLinkPage(link) -> resolveHubMenuFromPage(link, pageUrl)
+            // every Drive row (720p / 1080p / 2160p, each with its size)
+            // plus the FSL / FSLv2 / Pixel trio.
+            isHubLinkPage(link) -> resolveHubMenuFromPage(link, pageUrl, pageLabel)
             hubdriveRegex.containsMatchIn(link) -> listOfNotNull(resolveHubDrive(link))
             hubcloudRegex.containsMatchIn(link) -> resolveHubCloud(link)
             hubcdnRegex.containsMatchIn(link) -> {
@@ -1158,84 +1273,24 @@ class Hdhub4u : MainAPI() {
                 Log.w(TAG, "hubcdn ($host): Cloudflare Turnstile challenge — not resolvable")
                 emptyList()
             }
-            hdplay4uRegex.containsMatchIn(link) -> listOfNotNull(resolveHdPlay4u(link))
-            hdstreamRegex.containsMatchIn(link) -> listOfNotNull(resolveHdStream(link))
-            vidaraaRegex.containsMatchIn(link) -> listOfNotNull(resolveVidaraa(link))
+            // Everything else is refused by name. hdstream4u / hdplay4u /
+            // vidaraa used to be listed here as fallbacks; they are gone, so
+            // there is no code path left that can hand one to the player.
             else -> {
-                Log.w(TAG, "no resolver for $host — skipping")
+                Log.w(TAG, "no Drive resolver for $host — refusing (Drive links only)")
                 emptyList()
             }
         }
     }
 
     /**
-     * hdstream4u -> clean HLS.
-     *
-     *   https://hdstream4u.com/file/<code>
-     *   -> Dean-Edwards packed script; unpacking yields
-     *        var links={"hls2":"https://<cdn>/hls2/…/master.m3u8?t=…&s=…"}
-     *   -> real master playlist (480p/720p/960p/1080p, hi+en audio).
-     *
-     * Dean-Edwards packing is a dictionary substitution: every base-N token
-     * in the body is replaced by k[token]. Splitting on "#" and "&" separates
-     * the words without needing to unescape the JS string.
-     */
-    private suspend fun resolveHdStream(link: String): Resolved? {
-        val body = try {
-            app.get(link, referer = mainUrl, allowRedirects = true).text
-        } catch (e: Exception) {
-            Log.e(TAG, "hdstream: fetch failed ${e.message}")
-            return null
-        }
-        if (body.isBlank()) return null
-
-        // Fast path: an unpacked page already exposes the URL.
-        val direct = Regex("""https?://[^"'\s]+\.m3u8[^"'\s]*""").find(body)?.value
-        val hls = direct ?: run {
-            val packed = deenpack(body)
-            if (packed == null) {
-                Log.w(TAG, "hdstream: not packed and no m3u8 (${body.length} b)")
-                return null
-            }
-            Regex("""https?://[^"'\s\\]+\.m3u8[^"'\s\\]*""").find(packed)?.value
-        }
-        if (hls.isNullOrBlank()) {
-            Log.w(TAG, "hdstream: unpacked but no m3u8")
-            return null
-        }
-        val url = hls.replace("\\/", "/")
-        // The manifest advertises its own resolutions; take the biggest.
-        val quality = probeHlsQuality(url)
-        return Resolved(url, ExtractorLinkType.M3U8, quality)
-    }
-
-    /** Read RESOLUTION= tags from the master playlist. */
-    private suspend fun probeHlsQuality(masterUrl: String): Int {
-        val txt = try {
-            app.get(masterUrl, referer = mainUrl, allowRedirects = true).text
-        } catch (e: Exception) {
-            Log.w(TAG, "hdstream: master probe failed ${e.message}")
-            return 720
-        }
-        val heights = Regex("""RESOLUTION=\d+x(\d+)""").findAll(txt)
-            .mapNotNull { it.groupValues[1].toIntOrNull() }
-            .toList()
-        return heights.maxOrNull() ?: 720
-    }
-
-    /**
-     * Dean-Edwards packed-payload unpacker.
-     *
-     *   eval(function(p,a,c,k,e,d){…}('BODY',62,N,'K0|K1|…'.split('|'),0,{}))
-     *
-     * Tokens in BODY are numbers in base `a` (usually 62); each is replaced
-     * by k[token]. Splitting on "#" and "&" first means JS string escapes
-     * inside BODY never need decoding.
+     * Dean-Edwards unpacker, kept because hblinks' ad wrapper uses the same
+     * packer on some days. Returns the expanded script, or null when the
+     * body is not packed.
      */
     private fun deenpack(html: String): String? {
         val call = Regex(
-            """\}\('((?:[^'\\]|\\.)*)',\s*(\d+),\s*(\d+),\s*'((?:[^'\\]|\\.)*)'\.split\('\|'\)""",
-            RegexOption.DOT_MATCHES_ALL,
+            """eval\(function\(p,a,c,k,e,[rd]\)\{(.*?)\}\(\s*'(.*?)',\s*(\d+),\s*(\d+),\s*'(.*?)'\.split\('\|'\)"""
         ).find(html) ?: return null
 
         val body = call.groupValues[1]
@@ -1365,19 +1420,28 @@ class Hdhub4u : MainAPI() {
     }
 
     /**
-     * A Hub link page -> the HubCloud drive ids it publishes.
+     * A Hub link page -> every Drive row it publishes, with its label.
      *
-     *   https://hblinks.lol/archives/123581
-     *   480p   – hubdrive.blog/file/1868370972        (Drive)
-     *          | hubcdn.club/file/Qv6Ah8CVmpSQP…       (Instant — Turnstile)
-     *          | hubcloud.mov/drive/uspwnsjhybjtcgp     (Direct)
-     *   720p HEVC / 720p / 1080p … the same three columns per quality
+     *   https://hblinks.lol/archives/123581            (Dark S01E01)
+     *   480p –        hubdrive.blog/file/1868370972    Drive   0.19 GB
+     *                 hubcdn.club/file/Qv6Ah8CVmpSQ…   Instant (Turnstile)
+     *                 hubcloud.mov/drive/uspwnsjhybj…  Direct  (FSL menu)
+     *   720p HEVC –   … 720p 10Bit – … … 1080p HEVC – … 1080p 10Bit – … …
      *
-     * Only the hubcloud.mov rows are returned: hubdrive is tried by its own
-     * resolver and hubcdn is behind a Turnstile wall. The quality is read
-     * from the row label so the picker can say "· 1080p".
+     * Both Drive columns are returned. The post's own labels are collected
+     * too so a row can be named even before anything is fetched — but they
+     * are only ever a fallback, because the label is wrong often enough to
+     * matter (see qualityFromName).
+     *
+     * Rows appear in the order the page prints them; de-duplicated by URL.
      */
-    private suspend fun hubCloudIdsFrom(hubUrl: String): List<Pair<Int, String>> {
+    private data class HubRow(val label: String, val url: String) {
+        val isDrive: Boolean get() = Regex("""hubdrive\.[a-z]+/file/""", RegexOption.IGNORE_CASE).containsMatchIn(url)
+        val isCloud: Boolean get() = Regex("""hubcloud\.[a-z]+/drive/""", RegexOption.IGNORE_CASE).containsMatchIn(url)
+        val index: String get() = url.substringAfterLast('/')
+    }
+
+    private suspend fun hubRowsFrom(hubUrl: String, pageLabels: Map<String, String> = emptyMap()): List<HubRow> {
         val html = try {
             app.get(hubUrl, allowRedirects = true).text
         } catch (e: Exception) {
@@ -1385,57 +1449,94 @@ class Hdhub4u : MainAPI() {
             return emptyList()
         }
         if (html.isBlank()) return emptyList()
-        val out = mutableListOf<Pair<Int, String>>()
-        // Walk the page in order, remembering the last quality label seen.
-        // The label sits on the row, the anchors follow it.
-        var quality = 0
+
+        // Walk the page in order, remembering the quality label of the row
+        // the anchors belong to. Labels sit on the row, anchors follow.
+        val out = mutableListOf<HubRow>()
         val rowRegex = Regex(
-            """(?:(\d{3,4})\s*p\b|\b(4K|2160p)\b)|(<a[^>]+href="([^"]*hubcloud\.[a-z]+/drive/[A-Za-z0-9]+)"[^>]*>)""",
+            """(?:(\d{3,4})\s*p\b|\b(4K|2160p)\b[^<]{0,40})""" +
+                """|""" +
+                """(<a[^>]+href="(https?://(?:hubdrive|hubcloud|hubcdn)\.[a-z]+/(?:file|drive)/[A-Za-z0-9]+)"[^>]*>)""",
             RegexOption.IGNORE_CASE,
         )
+        var label = ""
+        var quality = 0
         for (m in rowRegex.findAll(html)) {
-            val q = m.groupValues[1].toIntOrNull() ?: m.groupValues[2].let { if (it.isNotBlank()) 2160 else 0 }
-            if (q > 0) { quality = q; continue }
+            val q = m.groupValues[1].toIntOrNull()
+                ?: m.groupValues[2].let { if (it.isNotBlank()) 2160 else 0 }
+            if (q > 0) {
+                quality = q
+                // Capture the rest of the row text as the descriptor
+                // ("HEVC", "10Bit", "WEB-DL [2.5GB]") — it separates two
+                // rows that share a quality.
+                val tail = Regex("""[^<]{0,44}""").find(html, m.range.last + 1)?.value.orEmpty()
+                label = (prettyQuality(q) + tail.trim().let { if (it.isBlank()) "" else " $it" }).trim()
+                continue
+            }
             val url = m.groupValues[4]
             if (url.isBlank()) continue
-            if (out.none { it.second == url }) out.add(quality to url)
+            if (out.none { it.url == url }) out.add(HubRow(label, url))
         }
-        Log.i(TAG, "hblinks: hubcloud rows=${out.map { "${prettyQuality(it.first)}→${it.second.takeLast(12)}" }}")
+        Log.i(TAG, "hblinks: ${out.size} drive row(s) on $hubUrl")
+        out.forEach { Log.i(TAG, "  · ${it.label.ifBlank { "?" }}  ${it.url}") }
         return out
     }
 
     /**
-     * A page's whole Hub menu, in the required order:
-     *     1. FSL Server   2. FSLV2 Server   3. Pixel Server
+     * A page's whole Drive menu, in the order the user asked for:
      *
-     * The drive ids come from the hblinks page; each one is handed to
-     * [resolveHubCloud], which returns the FSL/FSLv2/Pixel menu already
-     * sorted. Nothing from hdstream/play4u/vidaraa is used here.
+     *   1. 720p  (+ size)
+     *   2. 1080p (+ size)
+     *   3. 2160p (+ size)
+     *
+     * Both Drive columns are used, Drive first on a tie. Each row is resolved
+     * on its own so that every quality keeps its OWN file and its OWN size —
+     * collapsing to one stream would throw away the 8.17 GB 2160p copy that
+     * sits behind a row labelled "1080p".
+     *
+     * The hubcloud column additionally yields the FSL / FSLV2 / Pixel trio,
+     * which is appended to the same group.
      */
-    private suspend fun resolveHubMenuFromPage(link: String, pageUrl: String?): List<Resolved> {
+    private suspend fun resolveHubMenuFromPage(
+        link: String,
+        pageUrl: String?,
+        pageLabel: String = "",
+    ): List<Resolved> {
         // greenmotors is a door; hblinks is the room.
         val hubUrl = if (greenmotorsRegex.containsMatchIn(link)) {
             resolveGreenmotors(link, pageUrl) ?: return emptyList()
         } else link
 
-        val ids = hubCloudIdsFrom(hubUrl)
-        if (ids.isEmpty()) {
-            Log.w(TAG, "hubmenu: no hubcloud drive row on $hubUrl")
+        val rows = hubRowsFrom(hubUrl)
+        if (rows.isEmpty()) {
+            Log.w(TAG, "hubmenu: no drive rows on $hubUrl")
             return emptyList()
         }
 
-        val out = mutableListOf<Resolved>()
-        // Highest quality first; each drive id yields its own FSL/FSLv2/Pixel trio.
-        for ((q, drive) in ids.sortedByDescending { it.first }.take(3)) {
-            val menu = resolveHubCloud(drive)
-            for (r in menu) {
-                out.add(
-                    if (r.quality > 0) r else r.copy(quality = q)
-                )
+        // Direct hubdrive rows first (they are full files, one quality each),
+        // then the hubcloud rows that carry the server trio.
+        val ordered = rows.sortedByDescending {
+            when {
+                it.isDrive -> 2
+                it.isCloud -> 1
+                else -> 0
             }
-            if (out.isNotEmpty()) break   // first drive that answers is enough
         }
-        Log.i(TAG, "hubmenu: ${out.size} server(s) from ${ids.size} row(s) on $hubUrl")
+
+        val out = mutableListOf<Resolved>()
+        for (row in ordered) {
+            when {
+                row.isCloud -> {
+                    // FSL / FSLv2 / Pixel for this quality.
+                    val q = qualityOf(row.label) ?: qualityOf(pageLabel) ?: 0
+                    for (r in resolveHubCloud(row.url)) {
+                        out.add(r.copy(quality = if (r.quality > 0) r.quality else q))
+                    }
+                }
+                row.isDrive -> resolveHubDrive(row.url)?.let { out.add(it) }
+            }
+        }
+        Log.i(TAG, "hubmenu: ${out.size} stream(s) from ${rows.size} row(s) on $hubUrl")
         return out
     }
 
@@ -1490,6 +1591,16 @@ class Hdhub4u : MainAPI() {
             Log.e(TAG, "hubcloud: generate hop failed ${e.message}")
             return emptyList()
         }
+
+        // The drive page states the size outright — "<i id="size">1.11 GB" —
+        // and its <title> is the real file name. Both are needed because the
+        // FSL/FSLv2/Pixel trio shares one file and the hblinks row label is
+        // often wrong (see qualityFromName).
+        val driveSize = Regex("""<i id="size">([^<]+)""")
+            .find(html)?.groupValues?.get(1).orEmpty().let { humanSize(it) }
+        val driveName = Regex("""<title>([^<]*)</title>""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.get(1).orEmpty()
+        val driveQuality = qualityFromName(driveName.replace(".mkv", " ").replace('.', ' '))
 
         // The script assigns the real PixelServer URL; the href is a decoy.
         val pxl = Regex("""var\s+pxl\s*=\s*"([^"]+)"""").find(page)?.groupValues?.get(1)
@@ -1552,126 +1663,20 @@ class Hdhub4u : MainAPI() {
         val first = ordered.first()
         val rest = ordered.drop(1).map { it.label to it.url }
         val type = if (first.url.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-        return listOf(Resolved(first.url, type, 0, emptyList(), first.label, rest))
+        Log.i(TAG, "hubcloud: ${prettyQuality(driveQuality)} $driveSize — ${driveName.take(50)}")
+        return listOf(
+            Resolved(
+                first.url, type, driveQuality,
+                subs = emptyList(),
+                serverLabel = first.label,
+                extra = rest,
+                size = driveSize,
+            )
+        )
     }
 
-    /**
-     * hdplay4u -> HLS.  This is the source that makes the "Dark" style pages
-     * playable, so it is ranked first.
-     *
-     *   https://hdplay4u.tv/series/<imdb>/s-01/ep-02
-     *   -> the page embeds window.__PA_PLAY__ = {"streams":[{"m3u8_url":"pa!~…"}]}
-     *      and a litteral key: window.__PA_SEAL_KEY__ = "pa4u-stream-seal-v1"
-     *   -> "pa!~" payload is base64-url, then single-byte-repeating-XOR with
-     *      that key, which yields
-     *        https://<cdn>/range/<opaque>.jpg
-     *      The .jpg/.css/.html extension is camouflage — the body is a normal
-     *      #EXTM3U master (1080p HEVC + 720p, Hindi 5.1 / Hindi / English).
-     *
-     * IMPORTANT: read the key off the page every time. It is a literal today,
-     * but the CDN host rotates between requests (uprising.best, neopulse.vip),
-     * so nothing here may be hard-coded.
-     */
-    private suspend fun resolveHdPlay4u(link: String): Resolved? {
-        val html = try {
-            app.get(link, referer = mainUrl, allowRedirects = true).text
-        } catch (e: Exception) {
-            Log.e(TAG, "hdplay4u: fetch failed ${e.message}")
-            return null
-        }
-        if (html.isBlank()) return null
 
-        val sealKey = Regex("""__PA_SEAL_KEY__\s*=\s*"([^"]+)"""").find(html)?.groupValues?.get(1)
-        if (sealKey.isNullOrBlank()) {
-            Log.w(TAG, "hdplay4u: no __PA_SEAL_KEY__ on page (${html.length} b)")
-            return null
-        }
 
-        val sealed = Regex(""""m3u8_url"\s*:\s*"pa!~([A-Za-z0-9_\-]+)"""")
-            .find(html)?.groupValues?.get(1)
-            ?: Regex(""""video_url"\s*:\s*"pa!~([A-Za-z0-9_\-]+)"""")
-                .find(html)?.groupValues?.get(1)
-
-        if (sealed.isNullOrBlank()) {
-            Log.w(TAG, "hdplay4u: no sealed stream url on page")
-            return null
-        }
-
-        val url = unseal(sealed, sealKey) ?: run {
-            Log.w(TAG, "hdplay4u: unseal failed")
-            return null
-        }
-        if (!url.startsWith("http")) {
-            Log.w(TAG, "hdplay4u: unsealed to a non-url: ${url.take(40)}")
-            return null
-        }
-        val quality = probeHlsQuality(url)
-        return Resolved(url, ExtractorLinkType.M3U8, quality)
-    }
-
-    /**
-     * pa!~ unseal: base64-url decode, then XOR every byte with the key,
-     * cycling the key. The payload is padded by length, not by '='.
-     */
-    private fun unseal(payload: String, key: String): String? = try {
-        val b64 = payload.replace('-', '+').replace('_', '/')
-        val pad = (4 - b64.length % 4) % 4
-        val raw = android.util.Base64.decode(b64 + "=".repeat(pad), android.util.Base64.DEFAULT)
-        val k = key.toByteArray(Charsets.UTF_8)
-        if (k.isEmpty()) return null
-        val out = ByteArray(raw.size) { i -> (raw[i].toInt() xor k[i % k.size].toInt()).toByte() }
-        String(out, Charsets.UTF_8).trim()
-    } catch (e: Exception) {
-        Log.e(TAG, "unseal: ${e.message}")
-        null
-    }
-
-    /**
-     * vidaraa -> HLS.
-     *
-     *   https://vidaraa.cc/e/<filecode>
-     *   -> POST https://vidaraa.cc/api/stream   {"filecode":"<code>"}
-     *   -> {"streaming_url":"https://<cdn>/hls/…/master.m3u8?token=…",
-     *       "subtitles":[{"file_path":"…vtt","language":"English (AG)"}]}
-     *
-     * The master carries Hindi + English audio tracks and, for Dark EP2,
-     * 480p/720p. Used for episodes whose only source is vidaraa (Dark EP2
-     * is the case that surfaced this).
-     */
-    private suspend fun resolveVidaraa(link: String): Resolved? {
-        val code = Regex("""/e/([A-Za-z0-9]+)""").find(link)?.groupValues?.get(1) ?: run {
-            Log.w(TAG, "vidaraa: no file code in $link")
-            return null
-        }
-        val host = Regex("""^https?://[^/]+""").find(link)?.value ?: "https://vidaraa.cc"
-        val body = try {
-            app.post(
-                url = "$host/api/stream",
-                data = mapOf("filecode" to code),
-                referer = link,
-                headers = mapOf(
-                    "Content-Type" to "application/json",
-                    "Origin" to host,
-                ),
-                allowRedirects = true,
-            ).text
-        } catch (e: Exception) {
-            Log.e(TAG, "vidaraa $code: post failed ${e.message}")
-            return null
-        }
-        if (body.isBlank()) {
-            Log.e(TAG, "vidaraa $code: empty reply")
-            return null
-        }
-        val url = Regex(""""streaming_url"\s*:\s*"([^"]+)"""")
-            .find(body)?.groupValues?.get(1)?.replace("\\/", "/")
-        if (url.isNullOrBlank()) {
-            Log.w(TAG, "vidaraa $code: no streaming_url (${body.take(80)})")
-            return null
-        }
-        val quality = probeHlsQuality(url)
-        return Resolved(url, ExtractorLinkType.M3U8, quality)
-    }
 
     /**
      * hubdrive -> direct file.
@@ -1719,12 +1724,23 @@ class Hdhub4u : MainAPI() {
             Log.e(TAG, "hubdrive $id: no gd field")
             return null
         }
+        // The reply carries "s" — the exact byte count — and "n" — the real
+        // file name. Both are authoritative; the page's row label is not.
+        //   {"code":"200","data":{"id":"2471195812",
+        //    "gd":"https://pub-…r2.dev/457e750fc3f488788601f0667c648933",
+        //    "s":1284107618,
+        //    "n":"The.Devils.Hour.S03E01.1080p.WEB-DL…mkv"}}
         val name = Regex(""""n"\s*:\s*"([^"]+)"""")
             .find(body)?.groupValues?.get(1)?.replace("\\/", "/").orEmpty()
-        val quality = Regex("""(\d{3,4})p""", RegexOption.IGNORE_CASE)
-            .find(name)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        val sizeBytes = Regex(""""s"\s*:\s*(\d+)""")
+            .find(body)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        // "s" is present on every reply observed; if a future page drops it
+        // the size is simply omitted rather than guessed.
+        val sizeText = humanSize(sizeBytes)
+        val quality = qualityFromName(name)
         val type = if (gd.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-        return Resolved(gd, type, quality)
+        Log.i(TAG, "hubdrive $id: ${prettyQuality(quality)} $sizeText — ${name.take(60)}")
+        return Resolved(gd, type, quality, size = sizeText)
     }
 
     companion object {
