@@ -23,7 +23,7 @@
     "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-    "fileSize": 649466,
+    "fileSize": 649582,
     "status": 1,
     "language": "hi",
     "authors": [
@@ -33,9 +33,9 @@
       "Movie",
       "TvSeries"
     ],
-    "version": 12,
+    "version": 13,
     "internalName": "Hdhub4u",
-    "description": "v12 \u2014 mainUrl is no longer hard-coded. The live domain is read at runtime from phisher98's domains.json registry (key HDHUB4u), so a rotation upstream needs no rebuild. hdhub4u.hot is no longer used as a base at all; the site beacon and brand splash pages remain only as fallbacks. Same Drive-only links, 720p \u2192 1080p \u2192 2160p, with sizes.",
+    "description": "v13 \u2014 FIXES 'Could not load Hdhub4u'. The plugin had been compiled against private test stubs, so it linked to classes CloudStream does not ship (CsapiKt, ExtractorKt, cloudstream3.NiceResponse/app). Now compiled against the real API surface: MainAPIKt, ExtractorApiKt, MainActivityKt.app, nicehttp.Requests. Plus v12's domains.json lookup and v11's self-healing.",
     "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u.cs3",
     "name": "HDHub4u"
   }
