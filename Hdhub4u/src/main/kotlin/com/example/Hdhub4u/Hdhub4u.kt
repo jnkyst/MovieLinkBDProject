@@ -433,11 +433,90 @@ class Hdhub4u : MainAPI() {
         // see the result and return without a request.
         baseLock.withLock {
             if (baseResolved && !force) return
+            // Second guard that does not depend on this class's statics.
+            // android.os.SystemClock.uptimeMillis() is the same number for
+            // every classloader in the process, so a boot id derived from it
+            // is a rendezvous point that survives CloudStream rebuilding the
+            // plugin. (On a $0 dev harness it is a constant, which is why the
+            // desktop test cannot catch this.)
+            // Layer 1: an on-disk marker. Works across classloaders AND across
+            // process restarts, and needs no shared JVM state at all.
+            val stamp = bootMarker()
+            if (stamp != null && !force) {
+                val onDisk = readResolveMarker()
+                if (onDisk != null && onDisk.first == stamp) {
+                    mainUrl = onDisk.second
+                    baseResolved = true
+                    Log.i(
+                        TAG,
+                        "ensureBase: reusing mirror from a previous loader in this boot " +
+                            "(no fetch): ${onDisk.second}",
+                    )
+                    return
+                }
+            }
             resolveBaseLocked(force)
+            if (stamp != null && baseResolved && mainUrl.isNotBlank()) {
+                lastResolveMarker = stamp
+                writeResolveMarker(stamp, mainUrl)
+            }
         }
     }
 
+    /**
+     * A value that is identical for every classloader in this process for the
+     * lifetime of the boot, and different after a reboot.
+     *
+     * Uses android.os.SystemClock via reflection so this file stays buildable
+     * and testable on a plain JVM (returns null there).
+     */
+    /**
+     * `<uptime-bucket>|<mirror>` in the app's cache dir — the cheapest possible
+     * cross-loader rendezvous, needing no shared statics. The path is set once
+     * by the plugin in load(); null on a plain JVM, which disables the feature.
+     */
+    private fun readResolveMarker(): Pair<Long, String>? = runCatching {
+        val f = markerPath ?: return null
+        val txt = java.io.File(f).readText().trim()
+        val cut = txt.indexOf('|')
+        if (cut <= 0) return null
+        val stamp = txt.substring(0, cut).toLong()
+        val url = txt.substring(cut + 1)
+        if (url.isBlank()) null else stamp to url
+    }.getOrNull()
+
+    private fun writeResolveMarker(stamp: Long, url: String) {
+        runCatching {
+            val p = markerPath ?: return
+            java.io.File(p).writeText("$stamp|$url")
+        }
+    }
+
+    /** Set by the plugin at load(); null keeps the dev harness offline-safe. */
+    private var markerPath: String?
+        get() = sharedMarkerPath
+        set(value) { sharedMarkerPath = value }
+
+    private fun bootMarker(): Long? = forcedMarker ?: runCatching {
+        val clazz = Class.forName("android.os.SystemClock")
+        val up = clazz.getMethod("uptimeMillis").invoke(null) as Long
+        // 512 MB per boot is plenty of resolution; two runs inside one boot
+        // collapse to the same marker, a reboot does not.
+        up / (0xFF_FF_FF_FFL / 8192)
+    }.getOrNull()
+
     private suspend fun resolveBaseLocked(force: Boolean) {
+        // DIAGNOSTIC (v19): printed once per resolution attempt. If several of
+        // these appear per screen, each one is a separate 368 KB GET — and the
+        // presence of two different `cls` values proves the companion object
+        // is NOT shared, i.e. every provider instance is in its own classloader.
+        Log.i(
+            TAG,
+            "resolveBase: BEGIN " +
+                "cls=${this@Hdhub4u.javaClass.classLoader?.hashCode()} " +
+                "shared=${System.identityHashCode(sharedBaseResolved)} " +
+                "gate=${System.identityHashCode(baseLock)}",
+        )
         val found = resolveBase()
         if (found != null) {
             if (found != mainUrl) Log.i(TAG, "ensureBase: $mainUrl -> $found")
@@ -2307,6 +2386,24 @@ class Hdhub4u : MainAPI() {
          * row resolves the base independently and each pays a 368 KB GET.
          */
         private val baseLock = kotlinx.coroutines.sync.Mutex()
+
+        /**
+         * Boot-scoped marker. Written by whichever copy of this class resolved
+         * the mirror, read by every other one. Null on a plain JVM.
+         */
+        @Volatile private var lastResolveMarker: Long? = null
+
+        /** Path to the on-disk resolve marker; set once in Plugin.load(). */
+        @Volatile var sharedMarkerPath: String? = null
+
+        /** Called from Hdhub4uPlugin.load(). */
+        fun configure(markerPath: String?) {
+            if (markerPath != null) sharedMarkerPath = markerPath
+        }
+
+        /** Test seam: lets a desktop harness supply a boot marker. */
+        @Volatile private var forcedMarker: Long? = null
+        fun forceBootMarkerForTest(v: Long?) { forcedMarker = v }
 
         /** Serialises + spaces hubdrive POSTs; see hubDriveFile(). */
         private val hubdriveGate = Semaphore(1)

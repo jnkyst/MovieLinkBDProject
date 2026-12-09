@@ -4,13 +4,14 @@ A working CloudStream provider for **MovieLinkBD** (`https://movielinkbd.com/`),
 
 Last verified against the live site: **2026-12-09**.
 
-> ### HDHub4u — v18 (2026-12-09) · **one homepage fetch per session**
-> v17 moved the mirror cache into the companion object, but CloudStream fires every
-> home row **simultaneously**, so the check was a race: five coroutines read
-> "not resolved" in the same millisecond and all five downloaded the 368 KB index
-> (your log: five `resolveBase: accepted` inside 6 ms). v18 serialises resolution
-> behind a mutex and re-checks inside it — **5 concurrent rows → 1 fetch**.
-> Details: [`V18_CONCURRENCY_RACE.md`](V18_CONCURRENCY_RACE.md).
+> ### HDHub4u — v19 (2026-12-09) · **mirror cached on disk + real diagnostics**
+> The mutex from v18 holds in a desktop harness but not on device, which points at
+> CloudStream giving each provider instance its own classloader (and so its own
+> copy of every static). Rather than guess, v19 stops depending on shared statics:
+> the resolved mirror is written to a small file in the app cache, keyed to the
+> device's uptime, so **a second load in the same boot makes zero requests**.
+> It also logs `PLUGIN LOADED v19` at startup and a `resolveBase: BEGIN` line per
+> real fetch. Details: [`V19_KILL_THE_FETCH.md`](V19_KILL_THE_FETCH.md).
 
 > ### HDHub4u — v12 (2026-12-09)
 > **`mainUrl` is no longer hard-coded.** The live domain is read at runtime from

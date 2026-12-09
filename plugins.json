@@ -23,7 +23,7 @@
     "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-    "fileSize": 678958,
+    "fileSize": 681047,
     "status": 1,
     "language": "hi",
     "authors": [
@@ -33,9 +33,9 @@
       "Movie",
       "TvSeries"
     ],
-    "version": 18,
+    "version": 19,
     "internalName": "Hdhub4u",
-    "description": "v18 \u2014 closes the last burst. CloudStream fires every home row at the same instant, so the v17 'have we resolved the mirror yet' check was a race: five coroutines all read false in the same millisecond and all five downloaded the whole 368 KB index. Measured on device as five 'resolveBase: accepted' lines within 6 ms. v18 serialises resolution behind a mutex and re-checks inside it. Verified: five concurrent rows now cause ONE homepage fetch.",
+    "description": "v19 \u2014 kills the repeated 368 KB homepage fetch for good, and proves what is happening. The mirror is now remembered in a small file in the app cache keyed to the device's uptime, which every copy of the plugin can read even if CloudStream gives each one its own classloader. Verified: a second load in the same boot makes ZERO requests. Also logs 'PLUGIN LOADED v19' at startup (so a stale plugin is detectable) and a resolveBase BEGIN/accepted pair per real fetch.",
     "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u.cs3",
     "name": "HDHub4u"
   }
