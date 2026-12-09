@@ -21,7 +21,9 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.nodes.Document
@@ -424,6 +426,18 @@ class Hdhub4u : MainAPI() {
      */
     private suspend fun ensureBase(force: Boolean = false) {
         if (baseResolved && !force) return
+        // CloudStream fires every home row at once, so the plain check above
+        // is a race: five coroutines all read baseResolved == false in the
+        // same millisecond and all five download the whole index. Serialise
+        // it, and re-check inside the lock — the first one resolves, the rest
+        // see the result and return without a request.
+        baseLock.withLock {
+            if (baseResolved && !force) return
+            resolveBaseLocked(force)
+        }
+    }
+
+    private suspend fun resolveBaseLocked(force: Boolean) {
         val found = resolveBase()
         if (found != null) {
             if (found != mainUrl) Log.i(TAG, "ensureBase: $mainUrl -> $found")
@@ -2287,6 +2301,12 @@ class Hdhub4u : MainAPI() {
          */
         private const val BASE_RESOLVE_MIN_GAP_MS = 10 * 60 * 1000L
         @Volatile private var lastBaseResolveAt = 0L
+
+        /**
+         * Guards mirror resolution. Without it every concurrently-called home
+         * row resolves the base independently and each pays a 368 KB GET.
+         */
+        private val baseLock = kotlinx.coroutines.sync.Mutex()
 
         /** Serialises + spaces hubdrive POSTs; see hubDriveFile(). */
         private val hubdriveGate = Semaphore(1)

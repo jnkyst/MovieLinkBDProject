@@ -4,18 +4,13 @@ A working CloudStream provider for **MovieLinkBD** (`https://movielinkbd.com/`),
 
 Last verified against the live site: **2026-12-09**.
 
-> ### HDHub4u — v17 (2026-12-09) · **stops hammering the mirror**
-> The provider is rebuilt by CloudStream for every call, and the mirror-resolution
-> cache was a per-*instance* field — so every home row re-downloaded the whole
-> 368 KB homepage, and every screen re-POSTed all nine hubdrive ids at once. That
-> self-inflicted volume is what hubdrive answers with `code=408`. v17 moves that
-> state to the companion object (**5 instances → 1 homepage fetch**) and spaces
-> POSTs instead of firing nine simultaneously. Details:
-> [`V17_REQUEST_VOLUME_FIX.md`](V17_REQUEST_VOLUME_FIX.md).
->
-> **Install:** remove the old HDHub4u entry, refresh the repo, install **v17**,
-> restart CloudStream. If `code=408` still appears, switch Wi-Fi ↔ mobile data —
-> that separates our volume from their gate.
+> ### HDHub4u — v18 (2026-12-09) · **one homepage fetch per session**
+> v17 moved the mirror cache into the companion object, but CloudStream fires every
+> home row **simultaneously**, so the check was a race: five coroutines read
+> "not resolved" in the same millisecond and all five downloaded the 368 KB index
+> (your log: five `resolveBase: accepted` inside 6 ms). v18 serialises resolution
+> behind a mutex and re-checks inside it — **5 concurrent rows → 1 fetch**.
+> Details: [`V18_CONCURRENCY_RACE.md`](V18_CONCURRENCY_RACE.md).
 
 > ### HDHub4u — v12 (2026-12-09)
 > **`mainUrl` is no longer hard-coded.** The live domain is read at runtime from
