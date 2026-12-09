@@ -4,18 +4,37 @@ A working CloudStream provider for **MovieLinkBD** (`https://movielinkbd.com/`),
 
 Last verified against the live site: **2026-12-09**.
 
-> ### HDHub4u — v13 (2026-12-09) · **fixes "Could not load"**
-> v11 and v12 were compiled against private test stubs, so the dex linked to
-> classes CloudStream does not ship (`CsapiKt`, `ExtractorKt`,
-> `cloudstream3.NiceResponse`, `cloudstream3.app`) and the plugin failed at
-> load time. v13 is compiled against the real API surface — `MainAPIKt`,
-> `ExtractorApiKt`, `MainActivityKt.app`, `nicehttp.Requests` — and its host
-> symbols are verified identical to the v10 build that loaded fine.
-> Details: [`V13_LOAD_FIX.md`](V13_LOAD_FIX.md).
+> ### HDHub4u — v14 (2026-12-09) · **fixes "App or extension is outdated"**
+> v13 fixed *which* classes the plugin links to; v14 fixes *which methods*.
+> The stub's `get()`/`post()` parameter lists differed from
+> **NiceHttp 0.4.18** (the exact library CloudStream ships), so the dex called
+> `Requests.get$default(...)` with a descriptor the app does not have →
+> `NoSuchMethodError`. The api builders were also plain functions where upstream
+> they are **extension functions on `MainAPI`**, which shifts every descriptor.
+> Both are now signature-identical, verified with `javap` against the real
+> `com.github.Blatzar:NiceHttp:0.4.18` jar: **every one of the plugin's 31 host
+> calls matches the v10 build that runs, exactly.** Details:
+> [`V14_SIGNATURE_FIX.md`](V14_SIGNATURE_FIX.md).
 >
 > Carries v12's `domains.json` lookup (`"HDHUB4u"`) and v11's 3-pass
 > self-healing. **Install:** remove the old HDHub4u entry, refresh the repo,
-> install **v13**, then fully restart CloudStream.
+> install **v14**, then fully restart CloudStream.
+
+> ### HDHub4u — v12 (2026-12-09)
+> **`mainUrl` is no longer hard-coded.** The live domain is read at runtime from
+> [phisher98's `domains.json`](https://github.com/phisher98/Utils/blob/main/domains.json)
+> (key `"HDHUB4u"`), so an upstream rotation needs no rebuild. `hdhub4u.hot` is
+> gone as a base — it never served a catalogue, only a landing page. The site
+> beacon and brand splash pages remain as fallbacks only. Details:
+> [`V12_DYNAMIC_DOMAIN.md`](V12_DYNAMIC_DOMAIN.md).
+>
+> Also carries the v11 self-healing fix — up to **3 full resolve passes**, each
+> re-resolving the mirror and re-reading the post, so a rotated host or a
+> rate-limited `hubdrive` no longer becomes a permanent "No links found".
+>
+> **Install:** remove the old HDHub4u entry, refresh the repo, install **v12**,
+> then fully restart CloudStream. CloudStream will not replace a plugin whose
+> version number matches.
 
 > ⚠️ **If you're reading this because `github.com/jnkyst/MovieLinkBDProject` shows 404:**
 > the repo has not been created/pushed yet — see [Publish this repo](#publish-this-repo) below.
@@ -29,7 +48,7 @@ Last verified against the live site: **2026-12-09**.
 MovieLinkBDProject/
 ├── .github/workflows/build.yml      ← CI: builds the .cs3 + plugins.json onto `builds`
 ├── install/
-│   ├── Hdhub4u.cs3                  ← PREBUILT, INSTALLABLE (635 KB, self-contained)  ★ v13
+│   ├── Hdhub4u.cs3                  ← PREBUILT, INSTALLABLE (634 KB, self-contained)  ★ v12
 │   ├── MovieLinkBDProvider.cs3      ← PREBUILT, INSTALLABLE (690 KB, self-contained)
 │   └── plugins.json                 ← repository index entry (for hosting)
 ├── builds-seed/repo.json            ← file to put on the `builds` branch

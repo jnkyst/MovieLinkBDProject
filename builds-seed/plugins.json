@@ -23,7 +23,7 @@
     "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-    "fileSize": 649582,
+    "fileSize": 650783,
     "status": 1,
     "language": "hi",
     "authors": [
@@ -33,9 +33,9 @@
       "Movie",
       "TvSeries"
     ],
-    "version": 13,
+    "version": 14,
     "internalName": "Hdhub4u",
-    "description": "v13 \u2014 FIXES 'Could not load Hdhub4u'. The plugin had been compiled against private test stubs, so it linked to classes CloudStream does not ship (CsapiKt, ExtractorKt, cloudstream3.NiceResponse/app). Now compiled against the real API surface: MainAPIKt, ExtractorApiKt, MainActivityKt.app, nicehttp.Requests. Plus v12's domains.json lookup and v11's self-healing.",
+    "description": "v14 \u2014 FIXES 'App or extension is outdated / No static method Requests.get$default'. Methods were linked against a stub whose parameter list differed from NiceHttp 0.4.18, the library CloudStream ships, so the app could not resolve the call. Now compiled against the exact 0.4.18 descriptors, and the api builders are the real MainAPI extension functions. Every host call is verified identical to the v10 build that runs.",
     "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u.cs3",
     "name": "HDHub4u"
   }
