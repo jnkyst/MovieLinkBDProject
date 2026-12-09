@@ -420,7 +420,7 @@ class Hdhub4u : MainAPI() {
 
     /** Anything that counts as a source when parsing a page. */
     private val anySourceRegex = Regex(
-        """hubdrive\.[a-z]+/file/|hubcloud\.[a-z]+/drive/|hubcdn\.[a-z]+/file/|hblinks\.[a-z]+/archives/|greenmotors\.[a-z]+/\?id=""",
+        """hubdrive\.[a-z]+/(?:file|packs)/|hubcloud\.[a-z]+/drive/|hubcdn\.[a-z]+/file/|hblinks\.[a-z]+/archives/|greenmotors\.[a-z]+/\?id=""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -481,15 +481,37 @@ class Hdhub4u : MainAPI() {
             ?.let { m ->
                 val unit = m.groupValues[2].uppercase()
                 val v = m.groupValues[1]
-                return "$v $unit"
+                // The page's own "5GB" is really 5.03 GB; showing one decimal
+                // for GB and whole MB for everything below keeps the two
+                // sources comparable without inventing precision.
+                val pretty = when {
+                    !v.contains('.') && unit == "GB" -> "${"%.2f".format(v.toDoubleOrNull() ?: 0.0)} GB"
+                    !v.contains('.') && unit == "TB" -> "${"%.1f".format(v.toDoubleOrNull() ?: 0.0)} TB"
+                    else -> "$v $unit"
+                }
+                return pretty
             }
-        val bytes = t.takeWhile { it.isDigit() }.toLongOrNull() ?: return ""
-        if (bytes <= 0) return ""
-        return humanSize("${"%.2f".format(bytes / 1024.0 / 1024 / 1024)} GB")
+        // Only a string that is *entirely* digits is a byte count. Reading
+        // the leading digits of "720p – Drive | Instant" as 720 bytes is how
+        // "0.0 MB" ended up on every per-episode row and made each one look
+        // like a size-carrying overall row.
+        val bytes = if (t.all { it.isDigit() }) t.toLongOrNull() else null
+        if (bytes == null || bytes <= 0) return ""
+        return humanSize(bytes)
     }
 
-    private fun humanSize(bytes: Long): String =
-        if (bytes <= 0) "" else humanSize("${"%.2f".format(bytes / 1024.0 / 1024 / 1024)} GB")
+    /** True for "720p HEVC [2.2GB]" — the mark of a DOWNLOAD LINKS row. */
+    private fun hasBracketSize(label: String): Boolean =
+        Regex("""\[\s*[0-9.]+\s*(TB|GB|MB)\s*]""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(label)
+
+    /** Exact byte count -> "4.19 GB" / "412.66 MB". Always authoritative. */
+    private fun humanSize(bytes: Long): String {
+        if (bytes <= 0) return ""
+        val gb = bytes / 1024.0 / 1024 / 1024
+        return if (gb >= 1.0) "${"%.2f".format(gb)} GB"
+        else "${"%.1f".format(bytes / 1024.0 / 1024)} MB"
+    }
 
     /**
      * The line the picker shows:  "1080p · 1.2 GB · FSL Server".
@@ -823,6 +845,29 @@ class Hdhub4u : MainAPI() {
                 }
             }
             Log.w(TAG, "load: ${rows.size} episode rows but none had a usable source")
+        } else if (isSeriesPath(pageUrl) && packEpisodeCount(doc) > 1) {
+            // ── Layout C: no EPiSODE headings at all ──
+            // Some posts publish one hubdrive /packs/<slug> per quality and
+            // nothing else, e.g. Final Table S01:
+            //   <h3><a href="https://hubdrive.blog/packs/tzrzqqhh">720p EP – PACK</a></h3>
+            // The episode count lives inside the pack (one /file/ per
+            // episode), so it is read once here and the series is listed with
+            // that many episodes; loadLinks resolves the pack per episode.
+            val epCount = packEpisodeCount(doc)
+            val season = seasonOf(rawTitle) ?: seasonOf(cleanTitle(rawTitle)) ?: 1
+            val episodes = (1..epCount).map { ep ->
+                newEpisode(url = "hd|$pageUrl|$season|$ep|", initializer = {
+                    this.name = "S${"%02d".format(season)} • EPiSODE $ep [720p/1080p/2160p]"
+                    this.season = season
+                    this.episode = ep
+                    this.posterUrl = poster
+                }, fix = false)
+            }
+            Log.i(TAG, "load: series (pack layout) '${title.take(40)}' $epCount eps from packs")
+            return newTvSeriesLoadResponse(title, pageUrl, TvType.TvSeries, episodes) {
+                this.posterUrl = poster
+                this.plot = plot
+            }
         } else if (isSeriesPath(pageUrl) && anySourceRegex.containsMatchIn(doc.html())) {
             // A series page whose episode rows we could not parse is worse
             // than useless as a Movie — say so in the log rather than
@@ -884,6 +929,8 @@ class Hdhub4u : MainAPI() {
         val episode: Int,      // 0 = not an episode row
         val label: String,     // "720p" / "" when the site prints no quality
         val url: String,
+        val isHubDoor: Boolean = false,   // greenmotors/?id= — shared, not per-episode
+        val isOverall: Boolean = false,   // whole-season row from the "DOWNLOAD LINKS" block
     ) {
         val host: String get() = Regex("""^https?://([^/]+)""").find(url)?.groupValues?.get(1) ?: "?"
         val quality: Int
@@ -965,10 +1012,14 @@ class Hdhub4u : MainAPI() {
                 for (a in rowEl.select("a[href]")) {
                     val href = a.attr("href").trim()
                     if (isHubLinkPage(href)) {
-                        out.add(Src(num, rowLabel, href))
+                        out.add(Src(num, rowLabel, href, isHubDoor = true))
                         continue
                     }
                     if (!anySourceRegex.containsMatchIn(href)) continue
+                    // Use the anchor's own text as the quality, not the row's.
+                    // The row descriptor is "720p – | Instant | WATCH" and
+                    // qualityOf() reads that hyphen-separated text badly; the
+                    // anchor text is exactly "Drive" / "Instant".
                     out.add(Src(num, rowLabel, href))
                 }
                 row = rowEl.nextElementSibling()
@@ -985,6 +1036,29 @@ class Hdhub4u : MainAPI() {
      * ("720p HEVC [870MB]"); the WATCH ONLiNE row has no quality at all.
      */
     /** Does this page read like a series even if no rows parsed? */
+    /**
+     * Episode count implied by the post's `/packs/` links, 0 when none.
+     *
+     * A pack page lists one `/file/` per episode plus a whole-season .zip,
+     * so the count is "files that carry an SxxExx". Used both to recognise a
+     * pack-only series and to size its episode list.
+     */
+    private suspend fun packEpisodeCountOf(link: String): Int {
+        val html = try {
+            app.get(link, referer = mainUrl, allowRedirects = true).text
+        } catch (e: Exception) {
+            return 0
+        }
+        return Regex("""[Ss]\d{1,2}[Ee]\d{1,4}""").findAll(html).map { it.value }.distinct().count()
+    }
+
+    private suspend fun packEpisodeCount(doc: Document): Int {
+        val packs = Regex(
+            """https?://hubdrive\.[a-z]+/packs/[a-z0-9]+""", RegexOption.IGNORE_CASE
+        ).findAll(doc.html()).map { it.value }.distinct().take(3).toList()
+        return packs.maxOfOrNull { packEpisodeCountOf(it) } ?: 0
+    }
+
     private fun looksLikeSeriesPage(doc: Document): Boolean {
         val html = doc.html()
         return html.contains("episode", true) ||
@@ -1019,7 +1093,7 @@ class Hdhub4u : MainAPI() {
                     qualityOf(parent) != null -> parent
                     else -> "Hub"
                 }
-                if (!isPack(label)) out.add(Src(0, label, href))
+                out.add(Src(0, label, href, isHubDoor = true))
                 continue
             }
             if (!anySourceRegex.containsMatchIn(href)) continue
@@ -1030,7 +1104,9 @@ class Hdhub4u : MainAPI() {
                 qualityOf(parent) != null -> parent
                 else -> ""
             }
-            if (label.isNotBlank() && isPack(label)) continue
+            // Packs are kept: a /packs/<slug> page holds one file per
+            // episode, and on Panchayat / The Devil's Hour the 2160p row
+            // exists nowhere else.
             out.add(Src(0, label, href))
         }
         return out.distinctBy { it.url }
@@ -1107,7 +1183,7 @@ class Hdhub4u : MainAPI() {
                 async {
                     src to (try {
                         withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-                            resolveSource(src.url, pageUrl, src.label)
+                            resolveSource(src.url, pageUrl, src.label, episode)
                         } ?: emptyList()
                     } catch (e: Exception) {
                         Log.e(TAG, "resolve err ${src.host}: ${e.message}")
@@ -1209,7 +1285,43 @@ class Hdhub4u : MainAPI() {
             return emptyList()
         }
         return if (season != null && episode != null) {
-            val rows = episodeAnchors(doc).filter { it.episode == episode }
+            val rows = episodeAnchors(doc).filter { it.episode == episode }.toMutableList()
+            // The per-episode rows are not the whole post. Before the first
+            // EPiSODE heading every post prints a "DOWNLOAD LINKS" block with
+            // the whole-season qualities, and the 2160p row is almost always
+            // there and nowhere else:
+            //   <a href="…/packs/mvpeigel">4K/2160p SDR WEB-DL PACK [32.2GB]</a>
+            //   <a href="…/file/5104640268">1080p 10Bit HEVC [5GB]</a>
+            // Those are per-episode files too (a /packs/ page holds one file
+            // per episode), so collect them for the episode being opened.
+            // A greenmotors door printed in the "DOWNLOAD LINKS" block is
+            // decorative: on every post checked it is the SAME token, and it
+            // unseals to whatever archive the site is currently pointing at
+            // (today: Dark, hblinks/123581) — not this post at all. Following
+            // it is what put eight other episodes' files under E01. So it is
+            // only used when the episode has no Drive row of its own.
+            // "DOWNLOAD LINKS" always prints the size in brackets —
+            //   <a href="…/file/3621377094">720p HEVC [2.2GB]</a>
+            // — while a per-episode row reads "720p – Drive | Instant" and
+            // carries none. That bracket is what separates the two blocks:
+            // without it, every E02…E08 anchor is mistaken for an "overall"
+            // row (its parent <h4> says "1080p"), which is what surfaced all
+            // eight episodes under E01.
+            val hasOwnDrive = rows.any { it.url.contains("/file/") || it.url.contains("/packs/") }
+            val overall = movieAnchors(doc).filter { a ->
+                // A row belongs to the whole-season block when it prints a
+                // bracketed size ("720p HEVC [2.2GB]") OR points at a
+                // /packs/ listing ("720p EP – PACK"). A per-episode row does
+                // neither — it is "720p – Drive | Instant" on a /file/ link.
+                val blockish = hasBracketSize(a.label) || a.url.contains("/packs/")
+                blockish &&
+                    (passesQualityFilter(a.label) || isPack(a.label)) &&
+                    !(hasOwnDrive && a.isHubDoor)
+            }
+            for (src in overall) {
+                if (rows.any { it.url == src.url }) continue
+                rows.add(Src(episode, src.label, src.url, isOverall = true))
+            }
             rows.sortedByDescending { rank(it.url) }
         } else {
             // A movie page has no episode rows, and the greenmotors links on
@@ -1243,6 +1355,7 @@ class Hdhub4u : MainAPI() {
         val serverLabel: String = "",
         val extra: List<Pair<String, String>> = emptyList(),  // label to url
         val size: String = "",                                // "1.2 GB" when known
+        val fileName: String = "",                            // real name from the drive
     )
 
     /**
@@ -1258,14 +1371,15 @@ class Hdhub4u : MainAPI() {
         link: String,
         pageUrl: String? = null,
         pageLabel: String = "",
+        episode: Int? = null,
     ): List<Resolved> {
         val host = hostOf(link)
         return when {
             // The Hub link page: greenmotors door -> hblinks table ->
             // every Drive row (720p / 1080p / 2160p, each with its size)
             // plus the FSL / FSLv2 / Pixel trio.
-            isHubLinkPage(link) -> resolveHubMenuFromPage(link, pageUrl, pageLabel)
-            hubdriveRegex.containsMatchIn(link) -> listOfNotNull(resolveHubDrive(link))
+            isHubLinkPage(link) -> resolveHubMenuFromPage(link, pageUrl, pageLabel, episode)
+            hubdriveRegex.containsMatchIn(link) -> resolveHubDrive(link, episode)
             hubcloudRegex.containsMatchIn(link) -> resolveHubCloud(link)
             hubcdnRegex.containsMatchIn(link) -> {
                 // HubCloud's own front-end, but /file/ sits behind a Cloudflare
@@ -1501,6 +1615,7 @@ class Hdhub4u : MainAPI() {
         link: String,
         pageUrl: String?,
         pageLabel: String = "",
+        wantEpisode: Int? = null,
     ): List<Resolved> {
         // greenmotors is a door; hblinks is the room.
         val hubUrl = if (greenmotorsRegex.containsMatchIn(link)) {
@@ -1533,7 +1648,7 @@ class Hdhub4u : MainAPI() {
                         out.add(r.copy(quality = if (r.quality > 0) r.quality else q))
                     }
                 }
-                row.isDrive -> resolveHubDrive(row.url)?.let { out.add(it) }
+                row.isDrive -> out.addAll(resolveHubDrive(row.url, wantEpisode))
             }
         }
         Log.i(TAG, "hubmenu: ${out.size} stream(s) from ${rows.size} row(s) on $hubUrl")
@@ -1686,62 +1801,204 @@ class Hdhub4u : MainAPI() {
      *       X-Requested-With: XMLHttpRequest      ← the only required header
      *     -> https://pub-….r2.dev/<hash>   (HTTP 206, Matroska)
      */
-    private suspend fun resolveHubDrive(link: String): Resolved? {
+    /**
+     * hubdrive.blog/file/<id>  and  hubdrive.blog/packs/<slug>  ->  playable.
+     *
+     * `/file/<id>` is a page whose "Direct/Instant Download" button POSTs
+     * `/ajax.php?ajax=direct-download` with `id=<id>` and gets back
+     *
+     *   {"code":"200","file":"/dl/?id=…&gd=<b64>&n=<b64>&s=<bytes>",
+     *    "data":{"id","gd","s","n","t"}}
+     *
+     * `data.gd` is the Cloudflare R2 object the player streams.
+     *
+     * `/packs/<slug>` is a FOLDER page — "Panchayat - S05 4K/2160p SDR
+     * WEB-DL Packs", "9 files", "Total Size: 32.27 GB" — listing one
+     * `/file/<id>` per episode (plus a whole-season .zip, which is filtered
+     * out by requiring the episode number in the name). Every episode and
+     * the 2160p rows live here, so it is resolved per file, not per page.
+     *
+     * Three things make the POST fragile enough to need a retry loop:
+     *   1. it answers a blank 200 when the body is not form-encoded, when
+     *      GET is used, or occasionally at random;
+     *   2. without `Origin` + `X-Requested-With` it also blanks out;
+     *   3. the R2 host differs per mirror, so the whole call is retried once
+     *      against `hubdrive.blog` even if the page came from a sub-domain.
+     * A single attempt loses the whole episode, which is exactly the
+     * "no links found" this is here to stop.
+     */
+    private suspend fun resolveHubDrive(
+        link: String,
+        wantEpisode: Int? = null,
+    ): List<Resolved> {
+        // A pack page lists many files; a file page is one.
+        if (Regex("""/packs/""", RegexOption.IGNORE_CASE).containsMatchIn(link)) {
+            return resolveHubPack(link, wantEpisode)
+        }
         val id = Regex("""/file/([0-9]+)""").find(link)?.groupValues?.get(1) ?: run {
             Log.w(TAG, "hubdrive: no numeric file id in $link")
-            return null
+            return emptyList()
         }
+        return listOfNotNull(hubDriveFile(id, link))
+    }
+
+    /**
+     * One `/file/<id>` -> one Resolved, or null. Retried; see resolveHubDrive.
+     */
+    private suspend fun hubDriveFile(id: String, link: String): Resolved? {
         val host = Regex("""^https?://[^/]+""").find(link)?.value ?: "https://hubdrive.blog"
-        val body = try {
-            app.post(
-                url = "$host/ajax.php?ajax=direct-download",
-                data = mapOf("id" to id),
-                referer = link,
-                headers = mapOf(
-                    // Load-bearing: without this the endpoint answers with an
-                    // empty 200. Referer is optional — verified.
-                    "X-Requested-With" to "XMLHttpRequest",
-                    "Origin" to host,
-                ),
-                allowRedirects = true,
-            ).text
-        } catch (e: Exception) {
-            Log.e(TAG, "hubdrive $id: post failed ${e.message}")
-            return null
+        // Try the page's own host first, then the canonical one. The R2 host
+        // in the answer is absolute, so only the POST target changes.
+        val hosts = listOf(host, "https://hubdrive.blog").distinct()
+
+        var body = ""
+        for (h in hosts) {
+            for (attempt in 1..2) {
+                val got = try {
+                    app.post(
+                        url = "$h/ajax.php?ajax=direct-download",
+                        data = mapOf("id" to id),
+                        referer = "https://hubdrive.blog/file/$id",
+                        headers = mapOf(
+                            // Load-bearing: a friendly UA gets the same JSON,
+                            // but this pair is what the site's own JS sends.
+                            "X-Requested-With" to "XMLHttpRequest",
+                            "Origin" to "https://hubdrive.blog",
+                            "Referer" to "https://hubdrive.blog/file/$id",
+                            "Accept" to "application/json, text/javascript, */*; q=0.01",
+                        ),
+                        allowRedirects = true,
+                    ).text
+                } catch (e: Exception) {
+                    Log.w(TAG, "hubdrive $id: post $h try$attempt failed — ${e.message}")
+                    continue
+                }
+                if (got.isNotBlank() && got.contains("\"code\"")) { body = got; break }
+                Log.w(TAG, "hubdrive $id: post $h try$attempt blank/odd (${got.length} b)")
+            }
+            if (body.isNotBlank()) break
         }
         if (body.isBlank()) {
-            Log.e(TAG, "hubdrive $id: empty reply")
+            Log.e(TAG, "hubdrive $id: every POST attempt came back empty")
             return null
         }
-        val code = Regex(""""code"\s*:\s*"?([0-9]+)"""").find(body)?.groupValues?.get(1)
+
+        val code = Regex("""\"code\"\s*:\s*\"?([0-9]+)""").find(body)?.groupValues?.get(1)
         if (code != "200") {
-            Log.e(TAG, "hubdrive $id: code=$code")
+            Log.e(TAG, "hubdrive $id: code=$code — ${body.take(80)}")
             return null
         }
-        val gd = Regex(""""gd"\s*:\s*"([^"]+)"""")
+        val gd = Regex("""\"gd\"\s*:\s*\"([^\"]+)\"""")
             .find(body)?.groupValues?.get(1)?.replace("\\/", "/")
         if (gd.isNullOrBlank()) {
-            Log.e(TAG, "hubdrive $id: no gd field")
+            Log.e(TAG, "hubdrive $id: no gd field — ${body.take(80)}")
             return null
         }
-        // The reply carries "s" — the exact byte count — and "n" — the real
-        // file name. Both are authoritative; the page's row label is not.
-        //   {"code":"200","data":{"id":"2471195812",
-        //    "gd":"https://pub-…r2.dev/457e750fc3f488788601f0667c648933",
-        //    "s":1284107618,
-        //    "n":"The.Devils.Hour.S03E01.1080p.WEB-DL…mkv"}}
-        val name = Regex(""""n"\s*:\s*"([^"]+)"""")
-            .find(body)?.groupValues?.get(1)?.replace("\\/", "/").orEmpty()
-        val sizeBytes = Regex(""""s"\s*:\s*(\d+)""")
-            .find(body)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-        // "s" is present on every reply observed; if a future page drops it
-        // the size is simply omitted rather than guessed.
-        val sizeText = humanSize(sizeBytes)
+        // "s" is the exact byte count and "n" the real file name. Both are
+        // authoritative; the page's row label is not. The same values also
+        // ride base64-encoded inside `file`, which is decoded as a fallback
+        // in case the data object is ever dropped from the reply.
+        val name = Regex("""\"n\"\s*:\s*\"([^\"]+)\"""")
+            .find(body)?.groupValues?.get(1)?.replace("\\/", "/")
+            ?: b64Field(body, "n").orEmpty()
+        val sizeBytes = Regex("""\"s\"\s*:\s*(\d+)""")
+            .find(body)?.groupValues?.get(1)?.toLongOrNull()
+            ?: b64Field(body, "s")?.toLongOrNull() ?: 0L
+
         val quality = qualityFromName(name)
+        val sizeText = humanSize(sizeBytes)
         val type = if (gd.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
         Log.i(TAG, "hubdrive $id: ${prettyQuality(quality)} $sizeText — ${name.take(60)}")
-        return Resolved(gd, type, quality, size = sizeText)
+        return Resolved(
+            gd, type, quality,
+            size = sizeText,
+            serverLabel = "HubDrive",
+            fileName = name,
+        )
     }
+
+    /**
+     * Episode number out of a real file name.
+     *   Panchayat.S05E01.4K.2160p…mkv      -> 1
+     *   The.Devils.Hour.S03.2160p…zip      -> null   (whole-season archive)
+     */
+    private fun fileEpisode(name: String): Int? {
+        Regex("""[Ss](\d{1,2})[Ee](\d{1,4})""").find(name)?.let {
+            return it.groupValues[2].toIntOrNull()
+        }
+        Regex("""\b[Ee][Pp]?(\d{1,4})\b""").find(name)?.let {
+            return it.groupValues[1].toIntOrNull()
+        }
+        return null
+    }
+
+    /** Decode `<key>=<base64>` out of the answer's `file` query string. */
+    private fun b64Field(body: String, key: String): String? {
+        val raw = Regex("""[?&]""" + Regex.escape(key) + """=([A-Za-z0-9+/=%]+)""")
+            .find(body)?.groupValues?.get(1) ?: return null
+        return b64any(java.net.URLDecoder.decode(raw, "UTF-8"))
+    }
+
+    /**
+     * hubdrive.blog/packs/<slug> -> the episode's own file inside the folder.
+     *
+     * The page is a listing, not a stream:
+     *   <div class="pack-clean-file pack-archive-row"
+     *        onclick="window.open('/file/34600742961','_blank')">
+     *   … <span class="pack-clean-meta-value">9 files</span>
+     *   … Total Size: 32.27 GB
+     *
+     * Each `/file/<id>` is resolved through hubDriveFile; the whole-season
+     * `.zip` (no `E<nn>` in its name) is dropped when an episode is asked
+     * for, so the user is never offered a 34 GB archive as "E01".
+     */
+    private suspend fun resolveHubPack(link: String, wantEpisode: Int?): List<Resolved> {
+        val html = try {
+            app.get(link, referer = mainUrl, allowRedirects = true).text
+        } catch (e: Exception) {
+            Log.e(TAG, "hubpack: fetch failed ${e.message}")
+            return emptyList()
+        }
+        if (html.isBlank()) {
+            Log.e(TAG, "hubpack: empty page $link")
+            return emptyList()
+        }
+        val packTitle = Regex("""<title>([^<]*)</title>""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.get(1).orEmpty()
+        val packQuality = qualityFromName(packTitle)
+        val ids = Regex("""/file/([0-9]+)""").findAll(html)
+            .map { it.groupValues[1] }.distinct().toList()
+        if (ids.isEmpty()) {
+            Log.w(TAG, "hubpack: no files on $link ($packTitle)")
+            return emptyList()
+        }
+        Log.i(TAG, "hubpack: ${prettyQuality(packQuality)} $packTitle — ${ids.size} file(s)")
+
+        val out = mutableListOf<Resolved>()
+        for (id in ids) {
+            val r = hubDriveFile(id, "https://hubdrive.blog/file/$id") ?: continue
+            // Keep only the episode that was asked for. The season .zip has
+            // no "E<nn>" in its name and is dropped here rather than being
+            // offered as a 34 GB "E01".
+            if (wantEpisode != null) {
+                val ep = fileEpisode(r.fileName)
+                if (ep != null && ep != wantEpisode) continue
+                if (ep == null) {
+                    Log.i(TAG, "hubpack: skip non-episode ${r.fileName.take(50)}")
+                    continue
+                }
+            }
+            val q = if (r.quality > 0) r.quality else packQuality
+            out.add(
+                if (q != r.quality) {
+                    Resolved(r.url, r.type, q, emptyList(), r.serverLabel, r.extra, r.size, r.fileName)
+                } else r
+            )
+        }
+        Log.i(TAG, "hubpack: ${out.size} episode file(s) kept")
+        return out
+    }
+
 
     companion object {
         private const val TAG = "Hdhub4u"

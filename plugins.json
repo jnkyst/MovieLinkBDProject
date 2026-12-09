@@ -23,7 +23,7 @@
     "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-    "fileSize": 710734,
+    "fileSize": 716478,
     "status": 1,
     "language": "hi",
     "authors": [
@@ -33,9 +33,9 @@
       "Movie",
       "TvSeries"
     ],
-    "version": 9,
+    "version": 10,
     "internalName": "Hdhub4u",
-    "description": "v9 \u2014 Drive links only, every post. Each entry shows quality and file size; 720p / 1080p / 2160p in that order. Quality comes from the real filename, size from the file itself. hdstream4u / hdplay4u / vidaraa removed entirely.",
+    "description": "v10 \u2014 FIXED 'no links found' on Panchayat S05 and The Devil's Hour S03. hubdrive POST now retried (blank 200 was losing whole episodes); the /packs/ folders are read so every episode gets its 2160p file; a misparsed overall row no longer leaks other episodes into E01.",
     "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u.cs3",
     "name": "HDHub4u"
   }
