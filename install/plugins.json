@@ -23,7 +23,7 @@
     "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-    "fileSize": 648950,
+    "fileSize": 649466,
     "status": 1,
     "language": "hi",
     "authors": [
@@ -33,9 +33,9 @@
       "Movie",
       "TvSeries"
     ],
-    "version": 11,
+    "version": 12,
     "internalName": "Hdhub4u",
-    "description": "v11 \u2014 SELF-HEALING build for 'No links found' on Panchayat S05 and The Devil's Hour S03. If a resolve pass comes back empty, the plugin now re-resolves the live mirror, re-reads the post and retries (up to 3 passes) instead of giving up; hubdrive POSTs get 3 attempts with backoff. Same Drive-only links, 720p \u2192 1080p \u2192 2160p, with real file sizes.",
+    "description": "v12 \u2014 mainUrl is no longer hard-coded. The live domain is read at runtime from phisher98's domains.json registry (key HDHUB4u), so a rotation upstream needs no rebuild. hdhub4u.hot is no longer used as a base at all; the site beacon and brand splash pages remain only as fallbacks. Same Drive-only links, 720p \u2192 1080p \u2192 2160p, with sizes.",
     "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u.cs3",
     "name": "HDHub4u"
   }

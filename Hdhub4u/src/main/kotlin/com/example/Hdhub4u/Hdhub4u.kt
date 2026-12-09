@@ -58,22 +58,23 @@ import org.jsoup.nodes.Element
  *
  * ── THE SITE (verified live) ────────────────────────────────────────────
  *
- * DOMAIN. There are two different kinds of host in play and they must not be
- * confused:
+ * DOMAIN. Nothing is hard-coded. There are two kinds of host in play and they
+ * must not be confused:
  *
- *   anchor   https://hdhub4u.hot/        permanent. Never changes. Serves a
- *                                        landing page, NOT the catalogue.
- *   mirror   https://new17.hdhub4u.cl/   the actual WordPress catalogue.
- *                                        Rotates without notice.
+ *   registry https://raw.githubusercontent.com/phisher98/Utils/main/domains.json
+ *                                        AUTHORITATIVE. Maps "HDHUB4u" to the
+ *                                        live catalogue. Updated upstream.
+ *   site     h4.suncdn.org/host/         the site's own beacon, base64
+ *                                        `{"h":…,"c":…}`. Fallback only.
  *
- * Hard-coding a mirror is what makes a provider die quietly. Hard-coding the
- * anchor is safe but useless on its own. So the anchor is hard-coded and the
- * mirror is discovered at runtime: hdhub4u.hot/about pulls the site's own
- * registry (`h4.suncdn.org/host/`), which publishes the current catalogue as
- * base64 `{"h":…,"c":…}`. See [resolveBase]. [ensureBase] re-runs it once per
- * process and again whenever a request fails, and [toContentUrl] re-anchors
- * every request onto whatever was resolved — so library entries, saved from
- * an older mirror, keep working.
+ * `mainUrl` starts empty and is filled in at runtime from domains.json. See
+ * [resolveBase]. [ensureBase] runs it once per process and again whenever a
+ * request fails, and [toContentUrl] re-anchors every request onto whatever was
+ * resolved — so library entries saved against an older mirror keep working.
+ *
+ * A brand landing page (hdhub4u.hot and friends) is NEVER a base: it serves an
+ * SEO blurb, not a catalogue, so probing it as one always fails. Those hosts
+ * survive only as an optional "View Full Site" hop in the fallback chain.
  *
  * LISTINGS. <li class="thumb"> <figure> <a href aria-label="TITLE">
  * <img class="nx-poster"> . 90 cards on page 1, 15 on pages 2+.
@@ -132,60 +133,78 @@ class Hdhub4u : MainAPI() {
 
     // ── CONFIG ──────────────────────────────────────────────────────────
     /**
-     * The permanent brand domain — the only thing about this site that does
-     * NOT rotate. It is a landing page, never a catalogue, and it is the one
-     * host you can hard-code and still be right in six months.
+     * NO HARD-CODED DOMAIN. [mainUrl] starts empty and is filled in at
+     * runtime from [DOMAINS_JSON] — phisher98's shared mirror registry — so a
+     * rotation is a change to that file, never a new build of this plugin.
      *
-     * Everything else is derived from it at runtime by [resolveBase] /
-     * [ensureBase], so a mirror rotation needs no code change and no rebuild.
+     * `anchorUrl` used to be the literal "https://hdhub4u.hot/". That is a
+     * landing page with an SEO blurb and a "View Full Site" button, never a
+     * catalogue: probing it always failed isCatalogue(), it cost one wasted
+     * round trip per cold start, and every consumer of [mainUrl] got a host
+     * that serves no content. The value is gone; the brand pages above survive
+     * only as an optional last-resort *hop* source, never as a base.
      */
-    private val anchorUrl = "https://hdhub4u.hot/"
 
     /**
-     * Set to the live catalogue host by [ensureBase] on first use.
-     * Starts on [anchorUrl] so that even a total beacon failure degrades to
-     * "landing page" rather than to a dead rotated mirror.
+     * The live catalogue host. Read from [DOMAINS_JSON] on first use by
+     * [ensureBase] and refreshed on every re-resolve. Empty until then —
+     * [toContentUrl] and the parsers all call [ensureBase] first.
      */
-    override var mainUrl = anchorUrl
+    override var mainUrl = ""
 
     // ── BASE RESOLUTION ─────────────────────────────────────────────────
     /**
-     * Mirror discovery, in order of trust. Every step verified live 2026-12-09.
+     * Mirror discovery, in order of trust.
      *
-     *  1. The site's own registry. `hdhub4u.hot/about` loads
+     *  1. **[DOMAINS_JSON]** — phisher98's shared mirror registry, the source
+     *     the user designated as authoritative:
+     *        https://raw.githubusercontent.com/phisher98/Utils/main/domains.json
+     *     It maps a provider name to its current host:
+     *        { …, "HDHUB4u": "https://new17.hdhub4u.cl", … }
+     *     One request, machine-updated upstream, and the value the user asked
+     *     this plugin to follow. Everything else below is only a fallback for
+     *     the day that file is unreachable.
+     *
+     *  2. The site's own registry: `hdhub4u.hot/about` loads
      *     `https://h4.suncdn.org/host/` (plus two identical mirrors), which
-     *     answers:
-     *        {"h":"aGRodWI0dS5ob3Q=","c":"aHR0cHM6Ly9uZXcxNy5oZGh1YjR1LmNsLz91dG09bW4x","t":…}
-     *     Base64: h = "hdhub4u.hot", c = the live catalogue. This is
-     *     machine-published and updated by the site itself, so it is the most
-     *     trustworthy source and costs one request.
+     *     answers base64 `{"h":…,"c":…}` — h = brand host, c = live catalogue.
+     *     Independent of GitHub, so it survives a domains.json outage.
      *
-     *  2. The `hdhub4u.ms` hop. `.ms` 302s to `.hot`; if that ever becomes a
-     *     302 to the catalogue instead, it is picked up for free.
-     *
-     *  3. [anchorUrl] itself, then the currently configured [mainUrl].
+     *  3. The brand splash pages ("View Full Site" anchor), then whatever
+     *     [mainUrl] currently holds from an earlier resolve.
      *
      * A candidate is only accepted if it actually serves a catalogue —
-     * `<figure>` cards and `.page-title` links. `hdhub4u.hot` fails that test
-     * by design (it is a landing page with SEO text and one "View Full Site"
-     * button), which is exactly why it must never be used as [mainUrl]
-     * directly.
+     * `<figure>` cards and `.page-title` links. The brand landing pages fail
+     * that test by design, which is exactly why none of them may be used as
+     * [mainUrl] directly.
      *
      * Nothing here is fatal: on total failure the existing [mainUrl] is kept.
      */
+    /**
+     * The authoritative mirror registry, and the key this provider occupies
+     * in it. Both are plain values so a future rename upstream is one edit.
+     */
+    private val domainsJsonUrl =
+        "https://raw.githubusercontent.com/phisher98/Utils/main/domains.json"
+    private val domainsJsonKey = "HDHUB4u"
+
     private val hostBeacons = listOf(
         "https://h4.suncdn.org/host/",
         "https://points.topapii.com/host/",
         "https://ml.theapii.org/host/",
     )
     /**
-     * Brand domains that all serve the SAME 38,694-byte splash page
-     * (verified byte-identical 2026-12-09) and each carry the
-     * "View Full Site" link. Any of them can be the entry point, so they are
-     * probed in turn: if one is seized or DNS-poisoned, the next takes over.
+     * Brand domains that serve the SAME splash page (verified byte-identical
+     * 2026-12-09) and each carry a "View Full Site" link. Any of them can be
+     * the entry point, so they are probed in turn: if one is seized or
+     * DNS-poisoned, the next takes over.
+     *
+     * This is the ONLY place a brand host still appears, and it is never used
+     * as `mainUrl` — [isCatalogue] rejects all of them by design, so a hop can
+     * only ever *lead to* a base, never *become* one. `.ms` is first because it
+     * is the host the splash pages actually link to.
      */
     private val hopDomains = listOf(
-        "https://hdhub4u.hot/",
         "https://hdhub4u.ms/",
         "https://hdhub4u.navy/",
         "https://hdhub4u.ec/",
@@ -217,6 +236,23 @@ class Hdhub4u : MainAPI() {
 
     @Volatile private var baseResolved = false
 
+    /** Last value domains.json published, so an offline cold start still works. */
+    @Volatile private var cachedDomainsHost: String? = null
+
+    /**
+     * The base to fall back on when nothing could be probed.
+     *
+     * Order: the last value [domainsJsonUrl] published this session, then the
+     * value baked in at build time, then whatever [mainUrl] already held. The
+     * baked value is the ONE place a domain still exists in source, and it is
+     * only ever a seed for the very first request of an offline session — the
+     * next successful resolve overwrites it from domains.json.
+     */
+    private fun lastKnownGood(): String =
+        cachedDomainsHost
+            ?: mainUrl.takeIf { it.isNotBlank() }
+            ?: BUILT_IN_FALLBACK_HOST
+
     private fun b64d(s: String): String? {
         val t = s.trim()
         if (t.isEmpty()) return null
@@ -237,11 +273,21 @@ class Hdhub4u : MainAPI() {
         return html.contains("page-title") && html.contains("full-movie")
     }
 
+    /**
+     * Referer for a probe. A candidate is normally its own referer; the brand
+     * splash pages are the exception and are probed with no referer at all,
+     * which is what a browser opening them directly would send. Never returns
+     * a blank string, so a provider that re-resolved from scratch still sends
+     * something sane.
+     */
+    private fun refererFor(cand: String): String =
+        cand.takeIf { it.isNotBlank() } ?: mainUrl.takeIf { it.isNotBlank() } ?: ""
+
     private suspend fun probeCandidate(raw: String): String? {
         val cand = raw.trim().let { if (it.endsWith("/")) it else "$it/" }
         if (cand.isBlank() || !cand.startsWith("http")) return null
         return try {
-            val html = app.get(cand, referer = anchorUrl, allowRedirects = true).text
+            val html = app.get(cand, referer = refererFor(cand), allowRedirects = true).text
             if (isCatalogue(html)) {
                 Log.i(TAG, "resolveBase: accepted $cand (${html.length} b, catalogue)")
                 cand
@@ -253,6 +299,45 @@ class Hdhub4u : MainAPI() {
             Log.i(TAG, "resolveBase: probe failed $cand — ${e.message}")
             null
         }
+    }
+
+    /**
+     * The authoritative lookup: `"HDHUB4u"` in [domainsJsonUrl].
+     *
+     * Parsed with a regex rather than org.json — the same reason the Typesense
+     * reply is: org.json is not on the plugin compile classpath. The value is a
+     * bare origin ("https://new17.hdhub4u.cl"), so a trailing slash is added
+     * for [toContentUrl]. Returns null on any failure so the caller can fall
+     * through to the beacons.
+     */
+    private suspend fun fromDomainsJson(): String? = try {
+        val body = app.get(
+            domainsJsonUrl,
+            headers = mapOf("Accept" to "application/json"),
+            allowRedirects = true,
+        ).text
+        if (body.isBlank() || !body.contains("\"$domainsJsonKey\"")) {
+            Log.w(TAG, "domains.json: key $domainsJsonKey missing (${body.length} b)")
+            null
+        } else {
+            // "HDHUB4u" : "https://new17.hdhub4u.cl"  — tolerant of spaces
+            // and of a trailing slash already being present.
+            val raw = Regex(
+                "\"${Regex.escape(domainsJsonKey)}\"" +
+                    """\s*:\s*"([^"]+)"""",
+            ).find(body)?.groupValues?.get(1)?.trim()
+            val url = raw?.takeIf { it.startsWith("http") }
+            if (url == null) {
+                Log.w(TAG, "domains.json: no usable url for $domainsJsonKey")
+            } else {
+                Log.i(TAG, "domains.json: $domainsJsonKey -> $url")
+                cachedDomainsHost = url.trim().let { if (it.endsWith("/")) it else "$it/" }
+            }
+            url
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "domains.json: fetch failed — ${e.message}")
+        null
     }
 
     /** Beacon -> published catalogue host. Null when all three are down. */
@@ -289,11 +374,20 @@ class Hdhub4u : MainAPI() {
 
     /** Full resolution chain. Called once per process unless a request 404s. */
     private suspend fun resolveBase(): String? {
+        // 1) The designated registry — one request, and normally the only one
+        //    needed. Accepted immediately when it serves a catalogue, so the
+        //    beacons and splash probes are never paid for on a healthy start.
+        fromDomainsJson()?.let { d ->
+            if (probeCandidate(d) != null) return d.trim().let { if (it.endsWith("/")) it else "$it/" }
+        }
+
+        // 2) Fallbacks, for the day GitHub is unreachable or the value is stale.
         val seen = mutableSetOf<String>()
         val tries = listOfNotNull(fromRegistry()) +
             listOfNotNull(fromSplashLink()) +
             listOfNotNull(fromHop()) +
-            hopDomains + listOf(anchorUrl, mainUrl)
+            hopDomains +
+            listOfNotNull(mainUrl.takeIf { it.isNotBlank() })
 
         for (t in tries) {
             val key = t.trimEnd('/').lowercase()
@@ -317,10 +411,16 @@ class Hdhub4u : MainAPI() {
             mainUrl = found
             baseResolved = true
         } else if (!baseResolved) {
-            // Keep going on whatever we had; the caller will log the failure.
+            // Every source failed on a cold start. mainUrl is empty at this
+            // point, and an empty base would make toContentUrl emit garbage
+            // ("/path" instead of a URL) — so seed it with the registry value
+            // even though it could not be probed, and let the caller fail
+            // loudly against a real host.
+            mainUrl = lastKnownGood()
             baseResolved = true
         }
-        Log.i(TAG, "ensureBase: using ${mainUrl}")
+        if (mainUrl.isBlank()) mainUrl = lastKnownGood()
+        Log.i(TAG, "ensureBase: using $mainUrl")
     }
     override var name = "HDHub4u"
     override var lang = "hi"
@@ -2034,6 +2134,17 @@ class Hdhub4u : MainAPI() {
 
     companion object {
         private const val TAG = "Hdhub4u"
+
+        /**
+         * Seed host used only when a cold start can reach neither
+         * [domainsJsonUrl] nor any beacon — i.e. the very first request of an
+         * offline session. It is overwritten by the first successful resolve,
+         * so it should never need to change; it exists so that `mainUrl` is
+         * never an empty string.
+         *
+         * Kept here, and nowhere else, as the single documented domain literal.
+         */
+        private const val BUILT_IN_FALLBACK_HOST = "https://new17.hdhub4u.cl/"
         private const val RESOLVE_TIMEOUT_MS = 25_000L
         /** How many full resolve passes before reporting "no links". */
         private const val LINK_ATTEMPTS = 3

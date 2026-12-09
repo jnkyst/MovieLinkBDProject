@@ -4,16 +4,21 @@ A working CloudStream provider for **MovieLinkBD** (`https://movielinkbd.com/`),
 
 Last verified against the live site: **2026-12-09**.
 
-> ### HDHub4u — v11 (2026-12-09)
-> Fixes **"No links found"** on *The Devil's Hour S3* and *Panchayat S5*.
-> `loadLinks` now makes up to **3 full resolve passes** — before each retry it
-> force-refreshes the mirror base and re-reads the post, so a rotated host or a
-> rate-limited `hubdrive` no longer becomes a permanent empty result. `hubdrive`
-> POSTs get 3 attempts with backoff. Details: [`V11_FIX_REPORT.md`](V11_FIX_REPORT.md).
+> ### HDHub4u — v12 (2026-12-09)
+> **`mainUrl` is no longer hard-coded.** The live domain is read at runtime from
+> [phisher98's `domains.json`](https://github.com/phisher98/Utils/blob/main/domains.json)
+> (key `"HDHUB4u"`), so an upstream rotation needs no rebuild. `hdhub4u.hot` is
+> gone as a base — it never served a catalogue, only a landing page. The site
+> beacon and brand splash pages remain as fallbacks only. Details:
+> [`V12_DYNAMIC_DOMAIN.md`](V12_DYNAMIC_DOMAIN.md).
 >
-> **Install:** remove the old HDHub4u entry, refresh the repo, install **v11**,
+> Also carries the v11 self-healing fix — up to **3 full resolve passes**, each
+> re-resolving the mirror and re-reading the post, so a rotated host or a
+> rate-limited `hubdrive` no longer becomes a permanent "No links found".
+>
+> **Install:** remove the old HDHub4u entry, refresh the repo, install **v12**,
 > then fully restart CloudStream. CloudStream will not replace a plugin whose
-> version number matches, which is why this is 11 and not 10.
+> version number matches.
 
 > ⚠️ **If you're reading this because `github.com/jnkyst/MovieLinkBDProject` shows 404:**
 > the repo has not been created/pushed yet — see [Publish this repo](#publish-this-repo) below.
@@ -27,7 +32,7 @@ Last verified against the live site: **2026-12-09**.
 MovieLinkBDProject/
 ├── .github/workflows/build.yml      ← CI: builds the .cs3 + plugins.json onto `builds`
 ├── install/
-│   ├── Hdhub4u.cs3                  ← PREBUILT, INSTALLABLE (634 KB, self-contained)  ★ v11
+│   ├── Hdhub4u.cs3                  ← PREBUILT, INSTALLABLE (634 KB, self-contained)  ★ v12
 │   ├── MovieLinkBDProvider.cs3      ← PREBUILT, INSTALLABLE (690 KB, self-contained)
 │   └── plugins.json                 ← repository index entry (for hosting)
 ├── builds-seed/repo.json            ← file to put on the `builds` branch
