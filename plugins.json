@@ -23,7 +23,7 @@
     "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-    "fileSize": 716478,
+    "fileSize": 648950,
     "status": 1,
     "language": "hi",
     "authors": [
@@ -33,9 +33,9 @@
       "Movie",
       "TvSeries"
     ],
-    "version": 10,
+    "version": 11,
     "internalName": "Hdhub4u",
-    "description": "v10 \u2014 FIXED 'no links found' on Panchayat S05 and The Devil's Hour S03. hubdrive POST now retried (blank 200 was losing whole episodes); the /packs/ folders are read so every episode gets its 2160p file; a misparsed overall row no longer leaks other episodes into E01.",
+    "description": "v11 \u2014 SELF-HEALING build for 'No links found' on Panchayat S05 and The Devil's Hour S03. If a resolve pass comes back empty, the plugin now re-resolves the live mirror, re-reads the post and retries (up to 3 passes) instead of giving up; hubdrive POSTs get 3 attempts with backoff. Same Drive-only links, 720p \u2192 1080p \u2192 2160p, with real file sizes.",
     "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u.cs3",
     "name": "HDHub4u"
   }

@@ -2,7 +2,18 @@
 
 A working CloudStream provider for **MovieLinkBD** (`https://movielinkbd.com/`), written in Kotlin.
 
-Last verified against the live site: **2026-12-05**.
+Last verified against the live site: **2026-12-09**.
+
+> ### HDHub4u — v11 (2026-12-09)
+> Fixes **"No links found"** on *The Devil's Hour S3* and *Panchayat S5*.
+> `loadLinks` now makes up to **3 full resolve passes** — before each retry it
+> force-refreshes the mirror base and re-reads the post, so a rotated host or a
+> rate-limited `hubdrive` no longer becomes a permanent empty result. `hubdrive`
+> POSTs get 3 attempts with backoff. Details: [`V11_FIX_REPORT.md`](V11_FIX_REPORT.md).
+>
+> **Install:** remove the old HDHub4u entry, refresh the repo, install **v11**,
+> then fully restart CloudStream. CloudStream will not replace a plugin whose
+> version number matches, which is why this is 11 and not 10.
 
 > ⚠️ **If you're reading this because `github.com/jnkyst/MovieLinkBDProject` shows 404:**
 > the repo has not been created/pushed yet — see [Publish this repo](#publish-this-repo) below.
@@ -16,7 +27,8 @@ Last verified against the live site: **2026-12-05**.
 MovieLinkBDProject/
 ├── .github/workflows/build.yml      ← CI: builds the .cs3 + plugins.json onto `builds`
 ├── install/
-│   ├── MovieLinkBDProvider.cs3      ← PREBUILT, INSTALLABLE (695 KB, self-contained)
+│   ├── Hdhub4u.cs3                  ← PREBUILT, INSTALLABLE (634 KB, self-contained)  ★ v11
+│   ├── MovieLinkBDProvider.cs3      ← PREBUILT, INSTALLABLE (690 KB, self-contained)
 │   └── plugins.json                 ← repository index entry (for hosting)
 ├── builds-seed/repo.json            ← file to put on the `builds` branch
 ├── MovieLinkBDProvider/             ← the plugin source

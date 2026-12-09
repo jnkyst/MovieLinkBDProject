@@ -1178,8 +1178,29 @@ class Hdhub4u : MainAPI() {
         // Each candidate is resolved concurrently: a greenmotors row fans out
         // to one POST per Drive row, and doing those one after another is
         // what made a 9-row episode take half a minute.
+        // ── Resolve, and recover from a bad first pass ──────────────────
+        // One pass is not enough. A replaced mirror, a cold Cloudflare cookie
+        // or a rate-limited hubdrive will empty every candidate at once, and
+        // the correct answer is not "no links found" — it is to re-resolve
+        // the base host, re-read the page and try again from scratch.
+        var sourcesNow = sources
+        for (attempt in 1..LINK_ATTEMPTS) {
+            if (attempt > 1) {
+                // Drop anything the previous pass cached and rebuild the list.
+                Log.w(TAG, "loadLinks: pass $attempt — re-resolving the mirror")
+                ensureBase(force = true)
+                val again = (if (inline.isNotBlank()) listOf(Src(episode ?: 0, "", inline)) else emptyList()) +
+                    refetchSources(pageUrl, season, episode)
+                sourcesNow = again.filter { isAllowedHost(it.url) }
+                if (sourcesNow.isEmpty()) {
+                    Log.w(TAG, "loadLinks: pass $attempt found no Drive candidate at all")
+                    kotlinx.coroutines.delay(800L * attempt)
+                    continue
+                }
+            }
+
         val resolvedPairs = coroutineScope {
-            sources.map { src ->
+            sourcesNow.map { src ->
                 async {
                     src to (try {
                         withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
@@ -1247,9 +1268,14 @@ class Hdhub4u : MainAPI() {
             }
         }
 
-        // ── ordered emit: 720p, 1080p, 2160p ──
-        for ((q, title, link) in pending.sortedBy { it.first }) {
-            callback.invoke(link)
+            // ── ordered emit: 720p, 1080p, 2160p ──
+            for ((q, title, link) in pending.sortedBy { it.first }) {
+                callback.invoke(link)
+            }
+
+            if (found) break
+            Log.w(TAG, "loadLinks: pass $attempt resolved nothing usable")
+            kotlinx.coroutines.delay(900L * attempt)
         }
 
         if (!found) {
@@ -1853,7 +1879,7 @@ class Hdhub4u : MainAPI() {
 
         var body = ""
         for (h in hosts) {
-            for (attempt in 1..2) {
+            for (attempt in 1..3) {
                 val got = try {
                     app.post(
                         url = "$h/ajax.php?ajax=direct-download",
@@ -1870,11 +1896,17 @@ class Hdhub4u : MainAPI() {
                         allowRedirects = true,
                     ).text
                 } catch (e: Exception) {
+                    // A DNS/TLS failure usually means the door host is gone;
+                    // the next host in the list has a better chance than a
+                    // immediate re-dial, so fall through to it quickly.
                     Log.w(TAG, "hubdrive $id: post $h try$attempt failed — ${e.message}")
                     continue
                 }
                 if (got.isNotBlank() && got.contains("\"code\"")) { body = got; break }
                 Log.w(TAG, "hubdrive $id: post $h try$attempt blank/odd (${got.length} b)")
+                // 0-byte and "challenge" replies are transient; wait a beat so
+                // a rate limiter has time to forget us.
+                if (attempt < 3) kotlinx.coroutines.delay(700L * attempt)
             }
             if (body.isNotBlank()) break
         }
@@ -2003,6 +2035,8 @@ class Hdhub4u : MainAPI() {
     companion object {
         private const val TAG = "Hdhub4u"
         private const val RESOLVE_TIMEOUT_MS = 25_000L
+        /** How many full resolve passes before reporting "no links". */
+        private const val LINK_ATTEMPTS = 3
         /** Per-episode budget for the resolution probe that fills the label. */
         private const val EPISODE_QUALITY_PROBE_MS = 6_000L
     }
