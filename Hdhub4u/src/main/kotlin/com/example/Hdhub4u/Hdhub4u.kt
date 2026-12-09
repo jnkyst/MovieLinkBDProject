@@ -1022,15 +1022,7 @@ class Hdhub4u : MainAPI() {
                     // Drive row (22 calls) to answer "which quality?" — doing
                     // that for every episode of every post is why the list
                     // crawled. A Hub link row means "Drive", and that is enough.
-                    chosen != null && isHubLinkPage(chosen.url) -> "Drive"
-                    chosen != null -> {
-                        val probed = withTimeoutOrNull(EPISODE_QUALITY_PROBE_MS) {
-                            runCatching {
-                                resolveSource(chosen.url).firstOrNull()?.quality ?: 0
-                            }.getOrDefault(0)
-                        } ?: 0
-                        if (probed > 0) prettyQuality(probed) else "HD"
-                    }
+                    chosen != null -> "Drive"
                     else -> "no source"
                 }
 
@@ -1153,7 +1145,21 @@ class Hdhub4u : MainAPI() {
                 ?: 0
     }
 
-    private val epNumRegex = Regex("""EPiSODE\s*(\d{1,4})""", RegexOption.IGNORE_CASE)
+    /** Accept the site’s common row labels: EPiSODE 1, Episode 01, EP01, E01, S01E01. */
+    private val seasonEpisodeMarker = Regex(
+        """\b[Ss]\d{1,2}\s*[-._ ]*\s*[Ee]\s*0*(\d{1,4})\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val episodeMarker = Regex(
+        """\b(?:EP(?:ISODE)?|E)\s*0*(\d{1,4})\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private fun episodeNumber(text: String): Int? =
+        seasonEpisodeMarker.find(text)?.groupValues?.get(1)?.toIntOrNull()
+            ?: episodeMarker.find(text)?.groupValues?.get(1)?.toIntOrNull()
+            ?: Regex("""\b\d{1,2}x0*(\d{1,4})\b""", RegexOption.IGNORE_CASE)
+                .find(text)?.groupValues?.get(1)?.toIntOrNull()
 
     /**
      * Every episode-bearing source on the page, in either layout:
@@ -1176,42 +1182,63 @@ class Hdhub4u : MainAPI() {
     private fun episodeAnchors(doc: Document): List<Src> {
         val out = mutableListOf<Src>()
 
-        // ── Layout B: the number is ON an anchor ──
-        for (a in doc.select("a[href]")) {
-            val m = epNumRegex.find(a.text()) ?: continue
-            val num = m.groupValues[1].toIntOrNull() ?: continue
-            // The episode anchor itself is the Drive route: on a post without
-            // hubdrive anchors this greenmotors link is the only way in.
-            val self = a.attr("href").trim()
-            if (self.isNotBlank() && isHubLinkPage(self)) {
-                out.add(Src(num, "Drive", self))
+        fun addEpisodeSources(ep: Int, label: String, anchors: List<Element>) {
+            if (anchors.isEmpty()) return
+            // Prefer the actual HubDrive file when a row publishes both
+            // "Drive" and an Instant/Watch side door. A Watch token can be a
+            // shared, stale greenmotors interstitial; the direct HubDrive id
+            // is unambiguous and keeps us on the user-requested path.
+            val directDrive = anchors.filter { a ->
+                val href = a.absUrl("href").ifBlank { a.attr("href").trim() }
+                hubdriveRegex.containsMatchIn(href)
             }
-            // Sibling WATCH/PLYR links are collected only so that a post whose
-            // Drive route is broken is reported honestly instead of silently
-            // showing nothing. They are dropped by isAllowedHost in v9.
-            val row = a.parent()?.parent() ?: continue
-            for (sib in row.select("a[href]")) {
-                val href = sib.attr("href").trim()
-                if (href.isBlank() || href == self) continue
-                val label = sib.text().trim()   // "WATCH-1" / "PLYR-2"
-                if (!anySourceRegex.containsMatchIn(href)) continue
-                out.add(Src(num, label, href))
+            val chosen = if (directDrive.isNotEmpty()) directDrive else anchors.filter { a ->
+                val href = a.absUrl("href").ifBlank { a.attr("href").trim() }
+                isHubLinkPage(href) || hubcloudRegex.containsMatchIn(href)
+            }
+            for (a in chosen) {
+                val href = a.absUrl("href").ifBlank { a.attr("href").trim() }
+                val own = a.text().trim()
+                val labelText = listOf(label, own).filter { it.isNotBlank() }.joinToString(" ")
+                out.add(Src(ep, labelText.ifBlank { "Drive" }, href, isHubDoor = isHubLinkPage(href)))
             }
         }
 
-        // ── Layout A: the number is in a heading, links follow ──
-        for (h in doc.select("h3, h4")) {
-            if (h.selectFirst("a[href]") != null) continue  // Layout B headings
-            val m = epNumRegex.find(h.text()) ?: continue
-            val num = m.groupValues[1].toIntOrNull() ?: continue
+        // Layout B: the episode marker is the clickable heading itself.
+        // Keep this for posts such as Dark, where EPiSODE 1 is an anchor to a
+        // greenmotors door and the player buttons follow in sibling headings.
+        for (a in doc.select("a[href]")) {
+            val num = episodeNumber(a.text()) ?: continue
+            val self = a.absUrl("href").ifBlank { a.attr("href").trim() }
+            if (self.isNotBlank() && isHubLinkPage(self)) {
+                out.add(Src(num, "Drive", self, isHubDoor = true))
+            }
+        }
+
+        // Layout A: headings may either put the source anchors in a following
+        // row (older pages) OR inline the episode marker and all buttons in
+        // the same heading (Money Heist: "E01 – Drive | Instant | Watch").
+        // v20 only handled the first shape and only recognized the word
+        // "EPiSODE"; the current page uses compact E01/E02 labels inside h4s.
+        for (h in doc.select("h3, h4, h5, h6")) {
+            val num = episodeNumber(h.text()) ?: continue
+            val ownAnchors = h.select("a[href]").toList()
+            if (ownAnchors.isNotEmpty()) {
+                addEpisodeSources(num, h.text(), ownAnchors)
+                // If this is only a clickable episode label, continue into
+                // the following source rows as well.
+                if (ownAnchors.any { a ->
+                        val u = a.absUrl("href").ifBlank { a.attr("href") }
+                        hubdriveRegex.containsMatchIn(u) || isHubLinkPage(u) ||
+                            hubcloudRegex.containsMatchIn(u)
+                    }) continue
+            }
 
             var row: Element? = h.nextElementSibling()
             var guard = 0
             while (row != null && guard < 8) {
                 val rowEl = row
-                if (epNumRegex.containsMatchIn(rowEl.text())) break
-                // The row's own text carries the descriptor and sometimes the
-                // size: "720p 10Bit HEVC [2.1GB]", "1080p WEB-DL PACK [17.9GB]".
+                if (episodeNumber(rowEl.text()) != null) break
                 val rowText = rowEl.text().replace(Regex("""\s+"""), " ").trim()
                 val q = qualityOf(rowText)
                 val rowSize = humanSize(rowText)
@@ -1221,26 +1248,20 @@ class Hdhub4u : MainAPI() {
                         .find(rowText)?.let { append(" ").append(it.value.uppercase()) }
                     if (rowSize.isNotBlank()) append(" [").append(rowSize).append("]")
                 }.trim().ifBlank { if (q != null) "${q}p" else "Drive" }
-                for (a in rowEl.select("a[href]")) {
-                    val href = a.attr("href").trim()
-                    if (isHubLinkPage(href)) {
-                        out.add(Src(num, rowLabel, href, isHubDoor = true))
-                        continue
-                    }
-                    if (!anySourceRegex.containsMatchIn(href)) continue
-                    // Use the anchor's own text as the quality, not the row's.
-                    // The row descriptor is "720p – | Instant | WATCH" and
-                    // qualityOf() reads that hyphen-separated text badly; the
-                    // anchor text is exactly "Drive" / "Instant".
-                    out.add(Src(num, rowLabel, href))
-                }
+                addEpisodeSources(num, rowLabel, rowEl.select("a[href]").toList())
                 row = rowEl.nextElementSibling()
                 guard++
             }
         }
 
-        // De-duplicate (a row can be reachable from both passes).
-        return out.distinctBy { "${it.episode}|${it.url}" }
+        val unique = out.distinctBy { "${it.episode}|${it.url}" }
+        // When the same episode row publishes a real HubDrive file and a
+        // shared Watch/greenmotors token, keep the direct file route only.
+        // Overall quality packs are collected separately by refetchSources.
+        val episodesWithDirectDrive = unique
+            .filter { hubdriveRegex.containsMatchIn(it.url) }
+            .map { it.episode }.toSet()
+        return unique.filterNot { it.episode in episodesWithDirectDrive && it.isHubDoor }
     }
 
     /**
@@ -1276,17 +1297,17 @@ class Hdhub4u : MainAPI() {
         return html.contains("episode", true) ||
             html.contains("EPiSODE", true) ||
             html.contains("Season", true) ||
-            doc.select("a[href]").any { epNumRegex.find(it.text()) != null }
+            doc.select("a[href]").any { episodeNumber(it.text()) != null }
     }
 
     /** Every episode number visible in anchor/heading text, for the fallback. */
     private fun visibleEpisodeNumbers(doc: Document): Set<Int> {
         val out = mutableSetOf<Int>()
         for (a in doc.select("a[href]")) {
-            epNumRegex.find(a.text())?.groupValues?.get(1)?.toIntOrNull()?.let { out.add(it) }
+            episodeNumber(a.text())?.let { out.add(it) }
         }
         for (h in doc.select("h1, h2, h3, h4")) {
-            epNumRegex.find(h.text())?.groupValues?.get(1)?.toIntOrNull()?.let { out.add(it) }
+            episodeNumber(h.text())?.let { out.add(it) }
         }
         return out
     }
@@ -1558,16 +1579,13 @@ class Hdhub4u : MainAPI() {
             // without it, every E02…E08 anchor is mistaken for an "overall"
             // row (its parent <h4> says "1080p"), which is what surfaced all
             // eight episodes under E01.
-            val hasOwnDrive = rows.any { it.url.contains("/file/") || it.url.contains("/packs/") }
             val overall = movieAnchors(doc).filter { a ->
                 // A row belongs to the whole-season block when it prints a
                 // bracketed size ("720p HEVC [2.2GB]") OR points at a
                 // /packs/ listing ("720p EP – PACK"). A per-episode row does
                 // neither — it is "720p – Drive | Instant" on a /file/ link.
                 val blockish = hasBracketSize(a.label) || a.url.contains("/packs/")
-                blockish &&
-                    (passesQualityFilter(a.label) || isPack(a.label)) &&
-                    !(hasOwnDrive && a.isHubDoor)
+                blockish && (passesQualityFilter(a.label) || isPack(a.label))
             }
             for (src in overall) {
                 if (rows.any { it.url == src.url }) continue
@@ -1820,13 +1838,45 @@ class Hdhub4u : MainAPI() {
      *
      * Rows appear in the order the page prints them; de-duplicated by URL.
      */
-    private data class HubRow(val label: String, val url: String) {
+    private data class HubRow(
+        val label: String,
+        val url: String,
+        val episode: Int? = null,
+        val statedSize: String = "",
+    ) {
         val isDrive: Boolean get() = Regex("""hubdrive\.[a-z]+/file/""", RegexOption.IGNORE_CASE).containsMatchIn(url)
         val isCloud: Boolean get() = Regex("""hubcloud\.[a-z]+/drive/""", RegexOption.IGNORE_CASE).containsMatchIn(url)
         val index: String get() = url.substringAfterLast('/')
     }
 
-    private suspend fun hubRowsFrom(hubUrl: String, pageLabels: Map<String, String> = emptyMap()): List<HubRow> {
+    private fun titleTokens(text: String): Set<String> {
+        val ignored = setOf(
+            "the", "and", "for", "with", "from", "all", "episode", "episodes", "season",
+            "series", "movie", "download", "watch", "online", "full", "complete", "pack",
+            "hindi", "english", "dual", "audio", "dubbed", "web", "webrip", "webdl", "nf",
+            "netflix", "amzn", "hevc", "x264", "x265", "10bit", "720p", "1080p", "2160p",
+            "480p", "480", "720", "1080", "2160", "hubdrive", "hublinks", "hblinks",
+        )
+        return Regex("""[a-z0-9]+""", RegexOption.IGNORE_CASE).findAll(text.lowercase())
+            .map { it.value }
+            .filter { it.length >= 3 && it !in ignored && !it.matches(Regex("s?\d{1,3}")) }
+            .toSet()
+    }
+
+    /** Reject a stale/shared greenmotors door that unseals to another title. */
+    private fun sameContentPage(sourcePage: String?, hubTitle: String): Boolean {
+        if (sourcePage.isNullOrBlank() || hubTitle.isBlank()) return true
+        val slug = runCatching { java.net.URI(sourcePage).path.orEmpty() }
+            .getOrNull().orEmpty().substringAfterLast('/').replace('-', ' ').replace('_', ' ')
+        val expected = titleTokens(slug)
+        val actual = titleTokens(hubTitle)
+        if (expected.isEmpty()) return true
+        val hits = expected.count { it in actual }
+        val needed = if (expected.size <= 2) expected.size else 2
+        return hits >= needed
+    }
+
+    private suspend fun hubRowsFrom(hubUrl: String, sourcePageUrl: String? = null): List<HubRow> {
         val html = try {
             app.get(hubUrl, allowRedirects = true).text
         } catch (e: Exception) {
@@ -1834,6 +1884,12 @@ class Hdhub4u : MainAPI() {
             return emptyList()
         }
         if (html.isBlank()) return emptyList()
+        val hubTitle = Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .find(html)?.groupValues?.get(1)?.let { org.jsoup.Jsoup.parse(it).text() }.orEmpty()
+        if (!sameContentPage(sourcePageUrl, hubTitle)) {
+            Log.w(TAG, "hblinks: rejecting stale door for another title: $hubTitle")
+            return emptyList()
+        }
 
         // Walk the page in order, remembering the quality label of the row
         // the anchors belong to. Labels sit on the row, anchors follow.
@@ -1860,7 +1916,17 @@ class Hdhub4u : MainAPI() {
             }
             val url = m.groupValues[4]
             if (url.isBlank()) continue
-            if (out.none { it.url == url }) out.add(HubRow(label, url))
+            // The hblinks "Single Episode Links" table literally labels
+            // anchors "Episode 01 – 670MB". Retaining that metadata lets us
+            // skip the other 12 episodes before fetching their HubDrive pages.
+            val anchorStart = m.range.last + 1
+            val anchorEnd = html.indexOf("</a>", anchorStart, ignoreCase = true)
+            val anchorText = if (anchorEnd > anchorStart) {
+                org.jsoup.Jsoup.parse(html.substring(anchorStart, anchorEnd)).text().trim()
+            } else ""
+            val rowEpisode = episodeNumber(anchorText)
+            val statedSize = humanSize(anchorText)
+            if (out.none { it.url == url }) out.add(HubRow(label, url, rowEpisode, statedSize))
         }
         Log.i(TAG, "hblinks: ${out.size} drive row(s) on $hubUrl")
         out.forEach { Log.i(TAG, "  · ${it.label.ifBlank { "?" }}  ${it.url}") }
@@ -1893,7 +1959,7 @@ class Hdhub4u : MainAPI() {
             resolveGreenmotors(link, pageUrl) ?: return emptyList()
         } else link
 
-        val rows = hubRowsFrom(hubUrl)
+        val rows = hubRowsFrom(hubUrl, pageUrl)
         if (rows.isEmpty()) {
             Log.w(TAG, "hubmenu: no drive rows on $hubUrl")
             return emptyList()
@@ -1911,6 +1977,9 @@ class Hdhub4u : MainAPI() {
 
         val out = mutableListOf<Resolved>()
         for (row in ordered) {
+            if (wantEpisode != null && row.episode != null && row.episode != wantEpisode) {
+                continue
+            }
             when {
                 row.isCloud -> {
                     // FSL / FSLv2 / Pixel for this quality.
@@ -2110,7 +2179,15 @@ class Hdhub4u : MainAPI() {
             Log.w(TAG, "hubdrive: no numeric file id in $link")
             return emptyList()
         }
-        return listOfNotNull(hubDriveFile(id, link))
+        val resolved = hubDriveFile(id, link) ?: return emptyList()
+        if (wantEpisode != null) {
+            val actualEpisode = fileEpisode(resolved.fileName)
+            if (actualEpisode != wantEpisode) {
+                Log.i(TAG, "hubdrive $id: skip row for episode ${actualEpisode ?: "none"}; requested E$wantEpisode")
+                return emptyList()
+            }
+        }
+        return listOf(resolved)
     }
 
     /**
@@ -2382,12 +2459,9 @@ class Hdhub4u : MainAPI() {
      *   The.Devils.Hour.S03.2160p…zip      -> null   (whole-season archive)
      */
     private fun fileEpisode(name: String): Int? {
-        Regex("""[Ss](\d{1,2})[Ee](\d{1,4})""").find(name)?.let {
-            return it.groupValues[2].toIntOrNull()
-        }
-        Regex("""\b[Ee][Pp]?(\d{1,4})\b""").find(name)?.let {
-            return it.groupValues[1].toIntOrNull()
-        }
+        episodeNumber(name)?.let { return it }
+        Regex("""\b(?:part|chapter)\s*0*(\d{1,4})\b""", RegexOption.IGNORE_CASE)
+            .find(name)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
         return null
     }
 

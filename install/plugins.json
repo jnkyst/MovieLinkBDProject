@@ -33,9 +33,9 @@
       "Movie",
       "TvSeries"
     ],
-    "version": 20,
+    "version": 21,
     "internalName": "Hdhub4u",
-    "description": "v20 — bypasses hubdrive's phone-IP link-mint 408: reads the filename from ungated /file/<id>, derives MD5(filename), verifies the public R2 stream with a one-byte range request, and keeps exact quality + size labels. Falls back to ajax mint only if derivation is unavailable. Logs 'PLUGIN LOADED v20' and 'derived stream url (no mint request)' for successful derivation.",
+    "description": "v21 — fixes compact E01 episode-row parsing and resolves all HubDrive quality-pack links per episode; validates pack title and filters archive rows by episode filename.",
     "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u.cs3",
     "name": "HDHub4u"
   }
