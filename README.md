@@ -4,21 +4,18 @@ A working CloudStream provider for **MovieLinkBD** (`https://movielinkbd.com/`),
 
 Last verified against the live site: **2026-12-09**.
 
-> ### HDHub4u — v14 (2026-12-09) · **fixes "App or extension is outdated"**
-> v13 fixed *which* classes the plugin links to; v14 fixes *which methods*.
-> The stub's `get()`/`post()` parameter lists differed from
-> **NiceHttp 0.4.18** (the exact library CloudStream ships), so the dex called
-> `Requests.get$default(...)` with a descriptor the app does not have →
-> `NoSuchMethodError`. The api builders were also plain functions where upstream
-> they are **extension functions on `MainAPI`**, which shifts every descriptor.
-> Both are now signature-identical, verified with `javap` against the real
-> `com.github.Blatzar:NiceHttp:0.4.18` jar: **every one of the plugin's 31 host
-> calls matches the v10 build that runs, exactly.** Details:
-> [`V14_SIGNATURE_FIX.md`](V14_SIGNATURE_FIX.md).
+> ### HDHub4u — v15 (2026-12-09) · **fixes "interface was expected"**
+> `Found class com.lagradost.cloudstream3.MainPageRequest, but interface was
+> expected` — my stubs had the **kinds** wrong. Upstream `MainPageRequest` is a
+> `data class` (I had an interface) and `SearchResponse` / `LoadResponse` are
+> **interfaces** (I had classes). All 11 API types now mirror upstream, verified
+> type-by-type with `javap`, and every one of the plugin's 31 host calls is
+> descriptor-identical to the v10 build that runs on the device.
+> Details: [`V15_TYPE_KIND_FIX.md`](V15_TYPE_KIND_FIX.md).
 >
-> Carries v12's `domains.json` lookup (`"HDHUB4u"`) and v11's 3-pass
-> self-healing. **Install:** remove the old HDHub4u entry, refresh the repo,
-> install **v14**, then fully restart CloudStream.
+> Carries v14's NiceHttp 0.4.18 signatures, v12's `domains.json` lookup and
+> v11's 3-pass self-healing. **Install:** remove the old HDHub4u entry, refresh
+> the repo, install **v15**, then fully restart CloudStream.
 
 > ### HDHub4u — v12 (2026-12-09)
 > **`mainUrl` is no longer hard-coded.** The live domain is read at runtime from

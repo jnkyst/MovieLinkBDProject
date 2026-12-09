@@ -23,7 +23,7 @@
     "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-    "fileSize": 650783,
+    "fileSize": 678040,
     "status": 1,
     "language": "hi",
     "authors": [
@@ -33,9 +33,9 @@
       "Movie",
       "TvSeries"
     ],
-    "version": 14,
+    "version": 15,
     "internalName": "Hdhub4u",
-    "description": "v14 \u2014 FIXES 'App or extension is outdated / No static method Requests.get$default'. Methods were linked against a stub whose parameter list differed from NiceHttp 0.4.18, the library CloudStream ships, so the app could not resolve the call. Now compiled against the exact 0.4.18 descriptors, and the api builders are the real MainAPI extension functions. Every host call is verified identical to the v10 build that runs.",
+    "description": "v15 \u2014 FIXES 'Found class MainPageRequest, but interface was expected'. The plugin was built against stubs that had the kinds wrong: MainPageRequest is a data class upstream (not an interface) and SearchResponse/LoadResponse are interfaces (not classes). All 11 API types now match upstream exactly, and every one of the plugin's 31 host calls is descriptor-identical to the v10 build that runs.",
     "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u.cs3",
     "name": "HDHub4u"
   }
