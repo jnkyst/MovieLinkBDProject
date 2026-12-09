@@ -4,18 +4,18 @@ A working CloudStream provider for **MovieLinkBD** (`https://movielinkbd.com/`),
 
 Last verified against the live site: **2026-12-09**.
 
-> ### HDHub4u — v15 (2026-12-09) · **fixes "interface was expected"**
-> `Found class com.lagradost.cloudstream3.MainPageRequest, but interface was
-> expected` — my stubs had the **kinds** wrong. Upstream `MainPageRequest` is a
-> `data class` (I had an interface) and `SearchResponse` / `LoadResponse` are
-> **interfaces** (I had classes). All 11 API types now mirror upstream, verified
-> type-by-type with `javap`, and every one of the plugin's 31 host calls is
-> descriptor-identical to the v10 build that runs on the device.
-> Details: [`V15_TYPE_KIND_FIX.md`](V15_TYPE_KIND_FIX.md).
+> ### HDHub4u — v16 (2026-12-09) · **"No links found" explained**
+> The device log showed hubdrive answering `code:408 "Direct Download
+> Unavailable"` to every file id — while those same ids answered `code:200`
+> with live `.r2.dev` URLs from another network at the same moment. The plugin
+> runs fine; **the mirror is refusing your network**, not serving a broken
+> link. v16 caches every link it resolves (repeat loads: 2649 ms → 151 ms),
+> names the exact cause in logcat, and stops retrying a refusal that cannot
+> clear. Details: [`V16_NETWORK_REFUSAL.md`](V16_NETWORK_REFUSAL.md).
 >
-> Carries v14's NiceHttp 0.4.18 signatures, v12's `domains.json` lookup and
-> v11's 3-pass self-healing. **Install:** remove the old HDHub4u entry, refresh
-> the repo, install **v15**, then fully restart CloudStream.
+> **Install:** remove the old HDHub4u entry, refresh the repo, install **v16**,
+> restart CloudStream. If "No links found" returns, try the other network
+> (Wi-Fi ↔ mobile data) — that is the fastest test of whether it is the 408.
 
 > ### HDHub4u — v12 (2026-12-09)
 > **`mainUrl` is no longer hard-coded.** The live domain is read at runtime from

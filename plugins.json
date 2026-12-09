@@ -23,7 +23,7 @@
     "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-    "fileSize": 678040,
+    "fileSize": 678407,
     "status": 1,
     "language": "hi",
     "authors": [
@@ -33,9 +33,9 @@
       "Movie",
       "TvSeries"
     ],
-    "version": 15,
+    "version": 16,
     "internalName": "Hdhub4u",
-    "description": "v15 \u2014 FIXES 'Found class MainPageRequest, but interface was expected'. The plugin was built against stubs that had the kinds wrong: MainPageRequest is a data class upstream (not an interface) and SearchResponse/LoadResponse are interfaces (not classes). All 11 API types now match upstream exactly, and every one of the plugin's 31 host calls is descriptor-identical to the v10 build that runs.",
+    "description": "v16 \u2014 fixing the real cause of 'No links found'. The device log shows hubdrive answering code=408 'Direct Download Unavailable' to every file id, while the same ids answer code:200 from elsewhere \u2014 so the mirror has throttled/refused your network, not broken the links. v16 caches every link it resolves, names the exact failure in logcat, and stops burning three retry passes on a refusal that cannot clear.",
     "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u.cs3",
     "name": "HDHub4u"
   }

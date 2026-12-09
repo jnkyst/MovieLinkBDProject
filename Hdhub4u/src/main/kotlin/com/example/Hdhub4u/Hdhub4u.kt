@@ -1220,6 +1220,7 @@ class Hdhub4u : MainAPI() {
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         Log.i(TAG, "loadLinks data=${data.take(150)}")
+        lastRefusal = null
         ensureBase()
         if (!data.startsWith("hd|")) {
             Log.e(TAG, "loadLinks: payload not ours: ${data.take(60)}")
@@ -1375,6 +1376,14 @@ class Hdhub4u : MainAPI() {
 
             if (found) break
             Log.w(TAG, "loadLinks: pass $attempt resolved nothing usable")
+            // A 408 is a network-level refusal, not a cold cookie. Re-running
+            // the whole resolve two more times just burns 6s of the user's
+            // time and makes the throttle more annoyed — say why and stop.
+            // A blank reply is different: that one really can clear.
+            if (lastRefusal?.contains("408") == true) {
+                Log.w(TAG, "loadLinks: stopping early — hubdrive refused this network outright")
+                break
+            }
             kotlinx.coroutines.delay(900L * attempt)
         }
 
@@ -1393,6 +1402,10 @@ class Hdhub4u : MainAPI() {
                 "loadLinks: NO PLAYABLE SOURCE — ${sources.size} candidate(s) " +
                     "all failed. last error: ${lastError ?: "none"}"
             )
+            // The one line that separates "the site broke" from "the site is
+            // refusing this phone's network". If it says 408, retrying in the
+            // app will not help; a different connection or a cached link will.
+            lastRefusal?.let { Log.e(TAG, "loadLinks: ROOT CAUSE — $it") }
         }
         Log.i(TAG, "loadLinks: done, found=$found")
         return found
@@ -1483,6 +1496,24 @@ class Hdhub4u : MainAPI() {
         val size: String = "",                                // "1.2 GB" when known
         val fileName: String = "",                            // real name from the drive
     )
+
+    /**
+     * hubdrive file id -> stream already resolved this session.
+     *
+     * Not an optimisation. hubdrive answers `code:408 "Direct Download
+     * Unavailable"` once a network crosses its patience, and from then on it
+     * refuses that network for a long while — while the exact same ids keep
+     * answering `code:200` to somebody else. Keeping what we already got
+     * means a binge can outlive the throttle.
+     */
+    private val driveCache = java.util.concurrent.ConcurrentHashMap<String, Resolved>()
+
+    /**
+     * Why the last loadLinks came up empty, in words the log can print.
+     * Set by the hubdrive path, read by loadLinks when it gives up.
+     */
+    @Volatile
+    private var lastRefusal: String? = null
 
     /**
      * HubDrive and HubCloud only.
@@ -1972,12 +2003,24 @@ class Hdhub4u : MainAPI() {
      * One `/file/<id>` -> one Resolved, or null. Retried; see resolveHubDrive.
      */
     private suspend fun hubDriveFile(id: String, link: String): Resolved? {
+        // Already resolved once this session? Reuse it. Hubdrive throttles
+        // aggressively after a burst, and a link we hold is just as good as
+        // a fresh one — the R2 url it hands back is permanent, not signed
+        // with an expiry (the `t` field in the reply is the issue time).
+        driveCache[id]?.let {
+            Log.i(TAG, "hubdrive $id: reusing link resolved earlier this session")
+            return it
+        }
+
         val host = Regex("""^https?://[^/]+""").find(link)?.value ?: "https://hubdrive.blog"
         // Try the page's own host first, then the canonical one. The R2 host
         // in the answer is absolute, so only the POST target changes.
         val hosts = listOf(host, "https://hubdrive.blog").distinct()
 
         var body = ""
+        // What the last failed attempt actually got back, so the caller can
+        // write an accurate log line instead of a generic "no links".
+        var lastChallenge: String? = null
         for (h in hosts) {
             for (attempt in 1..3) {
                 val got = try {
@@ -2002,8 +2045,26 @@ class Hdhub4u : MainAPI() {
                     Log.w(TAG, "hubdrive $id: post $h try$attempt failed — ${e.message}")
                     continue
                 }
-                if (got.isNotBlank() && got.contains("\"code\"")) { body = got; break }
-                Log.w(TAG, "hubdrive $id: post $h try$attempt blank/odd (${got.length} b)")
+                if (got.isNotBlank() && got.contains("\"code\"")) {
+                    body = got
+                    lastChallenge = null
+                    break
+                }
+                // Three different things look like "nothing came back". Name
+                // them separately, because only one of them is retryable and
+                // one of them means the mirror is refusing this network
+                // outright rather than the file being gone:
+                //   empty      -> rate limit / WAF throttle      (retry later)
+                //   turnstile  -> Cloudflare interstitial          (needs a browser)
+                //   other      -> something unexpected           (log the head)
+                lastChallenge = when {
+                    got.isBlank() -> "empty"
+                    got.contains("turnstile", true) ||
+                        got.contains("challenge-platform", true) ||
+                        got.contains("cf-challenge", true) -> "turnstile"
+                    else -> "odd"
+                }
+                Log.w(TAG, "hubdrive $id: post $h try$attempt $lastChallenge (${got.length} b)")
                 // 0-byte and "challenge" replies are transient; wait a beat so
                 // a rate limiter has time to forget us.
                 if (attempt < 3) kotlinx.coroutines.delay(700L * attempt)
@@ -2011,13 +2072,33 @@ class Hdhub4u : MainAPI() {
             if (body.isNotBlank()) break
         }
         if (body.isBlank()) {
-            Log.e(TAG, "hubdrive $id: every POST attempt came back empty")
+            Log.e(
+                TAG,
+                "hubdrive $id: every POST attempt came back ${lastChallenge ?: "empty"} — " +
+                    "the mirror is throttling or refusing this network, not the file",
+            )
+            lastRefusal = "hubdrive returned nothing (${lastChallenge ?: "empty"}) — " +
+                "throttled for this network, not a broken link"
             return null
         }
 
         val code = Regex("""\"code\"\s*:\s*\"?([0-9]+)""").find(body)?.groupValues?.get(1)
         if (code != "200") {
-            Log.e(TAG, "hubdrive $id: code=$code — ${body.take(80)}")
+            // 408/"Direct Download Unavailable" is the server declining to
+            // mint a link *for this client right now* — the same file id
+            // answers code:200 from another network at the same moment.
+            // That distinction decides whether retrying is worth anything.
+            Log.e(
+                TAG,
+                "hubdrive $id: code=$code (${
+                    if (code == "408") "mirror refusing this network" else "unexpected"
+                }) — ${body.take(100)}",
+            )
+            lastRefusal = if (code == "408") {
+                "hubdrive:408 — the mirror is refusing link generation for this network"
+            } else {
+                "hubdrive:code=$code"
+            }
             return null
         }
         val gd = Regex("""\"gd\"\s*:\s*\"([^\"]+)\"""")
@@ -2041,6 +2122,14 @@ class Hdhub4u : MainAPI() {
         val sizeText = humanSize(sizeBytes)
         val type = if (gd.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
         Log.i(TAG, "hubdrive $id: ${prettyQuality(quality)} $sizeText — ${name.take(60)}")
+        // Remember the answer for this session: if hubdrive starts refusing us
+        // mid-session, the ids we already resolved still play.
+        driveCache[id] = Resolved(
+            gd, type, quality,
+            size = sizeText,
+            serverLabel = "HubDrive",
+            fileName = name,
+        )
         return Resolved(
             gd, type, quality,
             size = sizeText,
