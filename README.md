@@ -4,18 +4,18 @@ A working CloudStream provider for **MovieLinkBD** (`https://movielinkbd.com/`),
 
 Last verified against the live site: **2026-12-09**.
 
-> ### HDHub4u — v16 (2026-12-09) · **"No links found" explained**
-> The device log showed hubdrive answering `code:408 "Direct Download
-> Unavailable"` to every file id — while those same ids answered `code:200`
-> with live `.r2.dev` URLs from another network at the same moment. The plugin
-> runs fine; **the mirror is refusing your network**, not serving a broken
-> link. v16 caches every link it resolves (repeat loads: 2649 ms → 151 ms),
-> names the exact cause in logcat, and stops retrying a refusal that cannot
-> clear. Details: [`V16_NETWORK_REFUSAL.md`](V16_NETWORK_REFUSAL.md).
+> ### HDHub4u — v17 (2026-12-09) · **stops hammering the mirror**
+> The provider is rebuilt by CloudStream for every call, and the mirror-resolution
+> cache was a per-*instance* field — so every home row re-downloaded the whole
+> 368 KB homepage, and every screen re-POSTed all nine hubdrive ids at once. That
+> self-inflicted volume is what hubdrive answers with `code=408`. v17 moves that
+> state to the companion object (**5 instances → 1 homepage fetch**) and spaces
+> POSTs instead of firing nine simultaneously. Details:
+> [`V17_REQUEST_VOLUME_FIX.md`](V17_REQUEST_VOLUME_FIX.md).
 >
-> **Install:** remove the old HDHub4u entry, refresh the repo, install **v16**,
-> restart CloudStream. If "No links found" returns, try the other network
-> (Wi-Fi ↔ mobile data) — that is the fastest test of whether it is the 408.
+> **Install:** remove the old HDHub4u entry, refresh the repo, install **v17**,
+> restart CloudStream. If `code=408` still appears, switch Wi-Fi ↔ mobile data —
+> that separates our volume from their gate.
 
 > ### HDHub4u — v12 (2026-12-09)
 > **`mainUrl` is no longer hard-coded.** The live domain is read at runtime from

@@ -21,6 +21,8 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -150,7 +152,9 @@ class Hdhub4u : MainAPI() {
      * [ensureBase] and refreshed on every re-resolve. Empty until then —
      * [toContentUrl] and the parsers all call [ensureBase] first.
      */
-    override var mainUrl = ""
+    override var mainUrl: String
+        get() = sharedMainUrl
+        set(value) { sharedMainUrl = value }
 
     // ── BASE RESOLUTION ─────────────────────────────────────────────────
     /**
@@ -234,10 +238,25 @@ class Hdhub4u : MainAPI() {
         return null
     }
 
-    @Volatile private var baseResolved = false
+    /**
+     * Whether the mirror has been resolved yet.
+     *
+     * Lives in the companion, not the instance. CloudStream builds a fresh
+     * provider object per call — which is why the device log shows
+     * `resolveBase: accepted https://new17.hdhub4u.cl/ (368304 b, catalogue)`
+     * again and again, a millisecond apart, for every home row. As an
+     * instance field this was false every single time, so every row of every
+     * screen re-downloaded the whole 368 KB homepage. That self-inflicted
+     * volume is what hubdrive's limiter reacts to; the 408 wall follows.
+     */
+    private var baseResolved: Boolean
+        get() = sharedBaseResolved
+        set(value) { sharedBaseResolved = value }
 
     /** Last value domains.json published, so an offline cold start still works. */
-    @Volatile private var cachedDomainsHost: String? = null
+    private var cachedDomainsHost: String?
+        get() = sharedDomainsHost
+        set(value) { sharedDomainsHost = value }
 
     /**
      * The base to fall back on when nothing could be probed.
@@ -1506,14 +1525,16 @@ class Hdhub4u : MainAPI() {
      * answering `code:200` to somebody else. Keeping what we already got
      * means a binge can outlive the throttle.
      */
-    private val driveCache = java.util.concurrent.ConcurrentHashMap<String, Resolved>()
+    private val driveCache: java.util.concurrent.ConcurrentHashMap<String, Resolved>
+        get() = sharedDriveCache
 
     /**
      * Why the last loadLinks came up empty, in words the log can print.
      * Set by the hubdrive path, read by loadLinks when it gives up.
      */
-    @Volatile
-    private var lastRefusal: String? = null
+    private var lastRefusal: String?
+        get() = sharedLastRefusal
+        set(value) { sharedLastRefusal = value }
 
     /**
      * HubDrive and HubCloud only.
@@ -2021,6 +2042,13 @@ class Hdhub4u : MainAPI() {
         // What the last failed attempt actually got back, so the caller can
         // write an accurate log line instead of a generic "no links".
         var lastChallenge: String? = null
+
+        // Space the POSTs out. Nine of them fire in parallel from loadLinks,
+        // and a simultaneous burst is exactly the shape hubdrive's limiter
+        // punishes. Serialising costs ~9 x 250 ms, far less than a 408 wall.
+        hubdriveGate.withPermit {
+            kotlinx.coroutines.delay(HUBDRIVE_GAP_MS)
+        }
         for (h in hosts) {
             for (attempt in 1..3) {
                 val got = try {
@@ -2235,6 +2263,34 @@ class Hdhub4u : MainAPI() {
          */
         private const val BUILT_IN_FALLBACK_HOST = "https://new17.hdhub4u.cl/"
         private const val RESOLVE_TIMEOUT_MS = 25_000L
+
+        /**
+         * State that must outlive a single provider instance.
+         *
+         * CloudStream constructs the provider fresh for most calls, so
+         * anything that needs to remember across a screen has to live here.
+         * [baseResolved] is the important one: without it every home row
+         * re-fetched the 368 KB index and the mirror's limiter noticed.
+         */
+        /** The resolved mirror. Shared, because the provider is rebuilt per call. */
+        @Volatile var sharedMainUrl: String = ""
+
+        @Volatile private var sharedBaseResolved = false
+        @Volatile private var sharedDomainsHost: String? = null
+        @Volatile private var sharedLastRefusal: String? = null
+        private val sharedDriveCache =
+            java.util.concurrent.ConcurrentHashMap<String, Resolved>()
+
+        /**
+         * Minimum gap between full homepage re-resolves. A re-resolve costs a
+         * 368 KB GET; the mirror treats a run of them as abuse.
+         */
+        private const val BASE_RESOLVE_MIN_GAP_MS = 10 * 60 * 1000L
+        @Volatile private var lastBaseResolveAt = 0L
+
+        /** Serialises + spaces hubdrive POSTs; see hubDriveFile(). */
+        private val hubdriveGate = Semaphore(1)
+        private const val HUBDRIVE_GAP_MS = 250L
         /** How many full resolve passes before reporting "no links". */
         private const val LINK_ATTEMPTS = 3
         /** Per-episode budget for the resolution probe that fills the label. */

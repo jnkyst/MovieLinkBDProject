@@ -23,7 +23,7 @@
     "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-    "fileSize": 678407,
+    "fileSize": 679107,
     "status": 1,
     "language": "hi",
     "authors": [
@@ -33,9 +33,9 @@
       "Movie",
       "TvSeries"
     ],
-    "version": 16,
+    "version": 17,
     "internalName": "Hdhub4u",
-    "description": "v16 \u2014 fixing the real cause of 'No links found'. The device log shows hubdrive answering code=408 'Direct Download Unavailable' to every file id, while the same ids answer code:200 from elsewhere \u2014 so the mirror has throttled/refused your network, not broken the links. v16 caches every link it resolves, names the exact failure in logcat, and stops burning three retry passes on a refusal that cannot clear.",
+    "description": "v17 \u2014 the provider was rebuilt by CloudStream for every call, and its mirror-resolution cache was per-instance, so each home row re-downloaded the whole 368 KB homepage and every screen re-POSTed every hubdrive id. That self-inflicted volume is what hubdrive's limiter answers with code=408. v17 moves that state to the companion object (one homepage fetch per session, not one per row) and spaces hubdrive POSTs instead of firing nine at once.",
     "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u.cs3",
     "name": "HDHub4u"
   }
