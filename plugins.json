@@ -23,7 +23,7 @@
     "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-    "fileSize": 856413,
+    "fileSize": 85310,
     "status": 1,
     "language": "hi",
     "authors": [
@@ -35,8 +35,8 @@
     ],
     "version": 21,
     "internalName": "Hdhub4u",
-    "description": "v21 — fixes compact E01 episode-row parsing and resolves all HubDrive quality-pack links per episode; validates pack title and filters archive rows by episode filename.",
-    "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u.cs3",
+    "description": "v21 — fixes compact E01 episode-row parsing and resolves applicable HubDrive quality-pack links per episode; validates archive titles and filters archive rows by episode filename. Kotlin compile and CloudStream .cs3 packaging verified locally.",
+    "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u-v21.cs3",
     "name": "HDHub4u"
   }
 ]

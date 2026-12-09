@@ -1859,7 +1859,7 @@ class Hdhub4u : MainAPI() {
         )
         return Regex("""[a-z0-9]+""", RegexOption.IGNORE_CASE).findAll(text.lowercase())
             .map { it.value }
-            .filter { it.length >= 3 && it !in ignored && !it.matches(Regex("s?\d{1,3}")) }
+            .filter { it.length >= 3 && it !in ignored && !it.matches(Regex("""s?\d{1,3}""")) }
             .toSet()
     }
 
