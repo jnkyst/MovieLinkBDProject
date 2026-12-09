@@ -23,7 +23,7 @@
     "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-    "fileSize": 681047,
+    "fileSize": 856413,
     "status": 1,
     "language": "hi",
     "authors": [
@@ -33,9 +33,9 @@
       "Movie",
       "TvSeries"
     ],
-    "version": 19,
+    "version": 20,
     "internalName": "Hdhub4u",
-    "description": "v19 \u2014 kills the repeated 368 KB homepage fetch for good, and proves what is happening. The mirror is now remembered in a small file in the app cache keyed to the device's uptime, which every copy of the plugin can read even if CloudStream gives each one its own classloader. Verified: a second load in the same boot makes ZERO requests. Also logs 'PLUGIN LOADED v19' at startup (so a stale plugin is detectable) and a resolveBase BEGIN/accepted pair per real fetch.",
+    "description": "v20 — bypasses hubdrive's phone-IP link-mint 408: reads the filename from ungated /file/<id>, derives MD5(filename), verifies the public R2 stream with a one-byte range request, and keeps exact quality + size labels. Falls back to ajax mint only if derivation is unavailable. Logs 'PLUGIN LOADED v20' and 'derived stream url (no mint request)' for successful derivation.",
     "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u.cs3",
     "name": "HDHub4u"
   }

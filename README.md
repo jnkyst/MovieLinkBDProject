@@ -4,30 +4,18 @@ A working CloudStream provider for **MovieLinkBD** (`https://movielinkbd.com/`),
 
 Last verified against the live site: **2026-12-09**.
 
-> ### HDHub4u — v19 (2026-12-09) · **mirror cached on disk + real diagnostics**
-> The mutex from v18 holds in a desktop harness but not on device, which points at
-> CloudStream giving each provider instance its own classloader (and so its own
-> copy of every static). Rather than guess, v19 stops depending on shared statics:
-> the resolved mirror is written to a small file in the app cache, keyed to the
-> device's uptime, so **a second load in the same boot makes zero requests**.
-> It also logs `PLUGIN LOADED v19` at startup and a `resolveBase: BEGIN` line per
-> real fetch. Details: [`V19_KILL_THE_FETCH.md`](V19_KILL_THE_FETCH.md).
-
-> ### HDHub4u — v12 (2026-12-09)
-> **`mainUrl` is no longer hard-coded.** The live domain is read at runtime from
-> [phisher98's `domains.json`](https://github.com/phisher98/Utils/blob/main/domains.json)
-> (key `"HDHUB4u"`), so an upstream rotation needs no rebuild. `hdhub4u.hot` is
-> gone as a base — it never served a catalogue, only a landing page. The site
-> beacon and brand splash pages remain as fallbacks only. Details:
-> [`V12_DYNAMIC_DOMAIN.md`](V12_DYNAMIC_DOMAIN.md).
+> ### HDHub4u — v20 (2026-12-09) · **skip the refused mint endpoint**
+> The phone's 408 was at hubdrive's link-mint step, not at the video object. v20
+> reads the filename from the ungated `/file/<id>` page, computes `MD5(filename)`,
+> and uses the matching public R2 URL directly. A range request verifies the object
+> and gets its exact size; labels keep quality + size and the 720p → 1080p → 2160p
+> order. Ajax mint remains a fallback if derivation is unavailable. Details: 
+> [`V20_R2_KEY_DERIVATION.md`](V20_R2_KEY_DERIVATION.md).
 >
-> Also carries the v11 self-healing fix — up to **3 full resolve passes**, each
-> re-resolving the mirror and re-reading the post, so a rotated host or a
-> rate-limited `hubdrive` no longer becomes a permanent "No links found".
->
-> **Install:** remove the old HDHub4u entry, refresh the repo, install **v12**,
-> then fully restart CloudStream. CloudStream will not replace a plugin whose
-> version number matches.
+> **Device check:** install `install/Hdhub4u.cs3`, restart CloudStream, then use
+> `adb logcat -v time -s Hdhub4u:I Hdhub4u:W Hdhub4u:E '*:S'`. A successful file
+> should log `derived stream url (no mint request)`; send that filtered output to
+> confirm on-device behavior.
 
 > ⚠️ **If you're reading this because `github.com/jnkyst/MovieLinkBDProject` shows 404:**
 > the repo has not been created/pushed yet — see [Publish this repo](#publish-this-repo) below.

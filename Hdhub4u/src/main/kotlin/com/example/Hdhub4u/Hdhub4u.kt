@@ -2114,6 +2114,101 @@ class Hdhub4u : MainAPI() {
     }
 
     /**
+     * Build the stream url from the file page alone — no mint request.
+     *
+     * hubdrive's R2 object key is `md5(<exact filename>)`, and `/file/<id>`
+     * publishes that filename in its <title> (also in the <h6>). Both are
+     * ungated. So:
+     *
+     *     GET  /file/<id>                      -> "The.Devils.Hour.S03E01…mkv"
+     *     md5  that name                       -> 798555f83bc4f75964b988f613012b3c
+     *     HEAD https://pub-<acct>.r2.dev/<key> -> 200, video/matroska
+     *
+     * Returns null when the page will not give a filename or the derived url
+     * does not exist, so the caller can fall back to the mint call.
+     *
+     * The R2 account is read from the page when it publishes one; otherwise
+     * the known host is used. Object keys are md5, so a wrong account simply
+     * 404s and the fallback takes over — there is no silent wrong answer.
+     */
+    private suspend fun deriveDriveUrl(id: String, link: String): Resolved? {
+        val page = try {
+            app.get(link, referer = mainUrl, allowRedirects = true)
+        } catch (e: Exception) {
+            Log.w(TAG, "hubdrive $id: file page fetch failed — ${e.message}")
+            return null
+        }
+        val doc = page.document
+        val text = page.text
+
+        val name = sequenceOf(
+            doc.title(),
+            doc.selectFirst("h6")?.text().orEmpty(),
+        ).map { it.trim() }
+            .map { Regex("""^HubDrive\s*\|\s*(.+)$""").find(it)?.groupValues?.get(1) ?: it }
+            .map { it.trim() }
+            .firstOrNull { it.isNotBlank() && it.contains('.') && it.length > 8 }
+            ?: run {
+                Log.w(TAG, "hubdrive $id: no filename on the page")
+                return null
+            }
+
+        val key = md5Hex(name)
+        val accounts = sequenceOf(
+            Regex("""https?://(pub-[0-9a-f]{32})\.r2\.dev""")
+                .find(text)?.groupValues?.get(1),
+            R2_ACCOUNT,
+        ).filterNotNull().distinct()
+
+        for (acct in accounts) {
+            val url = "https://$acct.r2.dev/$key"
+            var bytes = 0L
+            val ok = try {
+                // Range 0-0 returns 206 with Content-Range: bytes 0-0/<total>,
+                // which gives the exact size without downloading anything.
+                val head = app.get(url, headers = mapOf("Range" to "bytes=0-0"))
+                // NiceResponse.headers is okhttp3.Headers (nicehttp 0.4.18).
+                val rangeHdr = head.headers["content-range"]
+                val lenHdr = head.headers["content-length"]
+                val parsedRange = Regex("""bytes\s+\d+-\d+/(\d+)""")
+                    .find(rangeHdr ?: "")?.groupValues?.get(1)?.toLongOrNull()
+                bytes = parsedRange ?: lenHdr?.toLongOrNull() ?: 0L
+                head.code in 200..299
+            } catch (e: Exception) {
+                false
+            }
+            if (!ok) continue
+            val quality = qualityFromName(name)
+            val res = Resolved(
+                url,
+                if (name.endsWith(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO,
+                quality,
+                size = if (bytes > 0) humanSize(bytes) else humanSizeFromName(name),
+                serverLabel = "HubDrive",
+                fileName = name,
+            )
+            driveCache[id] = res
+            Log.i(TAG, "hubdrive $id: ${prettyQuality(quality)} ${res.size} — ${name.take(60)}")
+            return res
+        }
+        Log.w(TAG, "hubdrive $id: derived key $key not present on ${accounts.toList()}")
+        return null
+    }
+
+    /** Size only when the name itself states one; the HEAD is authoritative. */
+    private fun humanSizeFromName(name: String): String {
+        val m = Regex("""(\d+(?:\.\d+)?)\s*(TB|GB|MB)""", RegexOption.IGNORE_CASE).find(name)
+            ?: return ""
+        return "${m.groupValues[1]} ${m.groupValues[2].uppercase()}"
+    }
+
+    private fun md5Hex(s: String): String {
+        val d = java.security.MessageDigest.getInstance("MD5")
+        val b = d.digest(s.toByteArray(Charsets.UTF_8))
+        return b.joinToString("") { "%02x".format(it) }
+    }
+
+    /**
      * One `/file/<id>` -> one Resolved, or null. Retried; see resolveHubDrive.
      */
     private suspend fun hubDriveFile(id: String, link: String): Resolved? {
@@ -2127,6 +2222,28 @@ class Hdhub4u : MainAPI() {
         }
 
         val host = Regex("""^https?://[^/]+""").find(link)?.value ?: "https://hubdrive.blog"
+
+        // ── PREFERRED PATH: derive the stream url, never ask to mint it ──
+        //
+        // hubdrive gates only ONE request: POST ajax.php?ajax=direct-download,
+        // which answers `code:408 "Direct Download Unavailable"` to a network
+        // it has decided to refuse. Everything else on the site is open — and
+        // the pieces needed to construct the stream url are all in the open:
+        //
+        //   /file/<id>            -> carries the exact filename, ungated
+        //   <filename>            -> md5(filename) IS the R2 object key
+        //   pub-<acct>.r2.dev/<k> -> public, unsigned, no expiry, no IP check
+        //
+        // Verified on 35/35 file ids from the device log (see V20). So the
+        // 408 cannot stop us: we simply never make the request it refuses.
+        deriveDriveUrl(id, link)?.let {
+            Log.i(TAG, "hubdrive $id: derived stream url (no mint request)")
+            return it
+        }
+
+        // Fallback only: the classic mint call, for the day the naming scheme
+        // changes or a page stops publishing its filename.
+        Log.i(TAG, "hubdrive $id: derivation unavailable, falling back to ajax mint")
         // Try the page's own host first, then the canonical one. The R2 host
         // in the answer is absolute, so only the POST target changes.
         val hosts = listOf(host, "https://hubdrive.blog").distinct()
@@ -2354,6 +2471,13 @@ class Hdhub4u : MainAPI() {
          *
          * Kept here, and nowhere else, as the single documented domain literal.
          */
+        /**
+         * Cloudflare R2 account that hubdrive serves downloads from. Object
+         * keys are md5(filename), so this is only half of the address — a
+         * wrong value here yields 404s, never a wrong file.
+         */
+        private const val R2_ACCOUNT = "pub-473152b005b04008bfed486a9106e129"
+
         private const val BUILT_IN_FALLBACK_HOST = "https://new17.hdhub4u.cl/"
         private const val RESOLVE_TIMEOUT_MS = 25_000L
 

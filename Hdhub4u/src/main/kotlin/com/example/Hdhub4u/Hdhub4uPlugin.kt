@@ -20,7 +20,7 @@ class Hdhub4uPlugin : Plugin() {
         // meaningless. Check this first when diagnosing.
         Log.i(
             "Hdhub4u",
-            "PLUGIN LOADED v19 loader=${this.javaClass.classLoader?.hashCode()}",
+            "PLUGIN LOADED v20 loader=${this.javaClass.classLoader?.hashCode()}",
         )
         // Mirror cache file. Kept on disk rather than in a static so that it
         // still works if CloudStream gives each provider instance its own
