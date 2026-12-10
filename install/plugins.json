@@ -23,7 +23,7 @@
     "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-    "fileSize": 87117,
+    "fileSize": 91682,
     "status": 1,
     "language": "hi",
     "authors": [
@@ -33,10 +33,10 @@
       "Movie",
       "TvSeries"
     ],
-    "version": 22,
+    "version": 23,
     "internalName": "Hdhub4u",
-    "description": "v22 — emits resolved streams as they complete instead of waiting for all candidates; caps parallel resolutions at four and reduces resolver timeout/retry delay. Kotlin compile and CloudStream package build verified locally.",
-    "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u-v22.cs3",
+    "description": "v23 \u2014 adds CSX-style standalone module alignment and extractor-based fallback resolution for hdstream4u, hdplay4u, and vidaraa when HubDrive/HubCloud yields no playable links. Build verified locally; live movie/episode validation still needs test URLs.",
+    "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u-v23.cs3",
     "name": "HDHub4u"
   }
 ]
