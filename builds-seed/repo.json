@@ -3,6 +3,6 @@
   "description": "MovieLinkBD plugin for CloudStream (jnkyst)",
   "manifestVersion": 1,
   "pluginLists": [
-    "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/builds/plugins.json"
+    "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/plugins.json"
   ]
 }

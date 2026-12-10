@@ -76,10 +76,6 @@ subprojects {
 
         // Stubs for all cloudstream classes
         cloudstream("com.lagradost:cloudstream3:pre-release")
-        // Coroutines are provided by CloudStream at runtime, but the API stub
-        // artifact does not expose them on the plugin compile classpath.
-        val compileOnly by configurations
-        compileOnly("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.1")
 
         // These dependencies can include any of those which are added by the app,
         // but you don't need to include any of them if you don't need them.

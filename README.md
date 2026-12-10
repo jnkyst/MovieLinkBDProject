@@ -2,7 +2,11 @@
 
 A working CloudStream provider for **MovieLinkBD** (`https://movielinkbd.com/`), written in Kotlin.
 
-Last verified against the live site: **2026-12-09**.
+Last verified against the live site: **2026-12-05**.
+
+> ⚠️ **If you're reading this because `github.com/jnkyst/MovieLinkBDProject` shows 404:**
+> the repo has not been created/pushed yet — see [Publish this repo](#publish-this-repo) below.
+> The prebuilt `.cs3` in `install/` works right now, no GitHub needed.
 
 ---
 
@@ -12,10 +16,9 @@ Last verified against the live site: **2026-12-09**.
 MovieLinkBDProject/
 ├── .github/workflows/build.yml      ← CI: builds the .cs3 + plugins.json onto `builds`
 ├── install/
-│   ├── MovieLinkBDProvider.cs3      ← PREBUILT, INSTALLABLE (690 KB, self-contained)
+│   ├── MovieLinkBDProvider.cs3      ← PREBUILT, INSTALLABLE (695 KB, self-contained)
 │   └── plugins.json                 ← repository index entry (for hosting)
-├── repo.json                        ← source for the `builds/repo.json` install endpoint
-├── builds-seed/repo.json            ← seed copy for initializing `builds`
+├── builds-seed/repo.json            ← file to put on the `builds` branch
 ├── MovieLinkBDProvider/             ← the plugin source
 │   ├── build.gradle.kts
 │   └── src/main/kotlin/com/example/MovieLinkBD/
@@ -29,15 +32,13 @@ MovieLinkBDProject/
 
 ---
 
-## Install in CloudStream
+## Install the plugin (no build, no GitHub)
 
-After the GitHub Actions build succeeds, add this repository in CloudStream under **Settings → Extensions → Add repository**:
-
-```
-https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/builds/repo.json
-```
-
-The workflow publishes both `repo.json` and `plugins.json` to the `builds` branch. For a manual local test, copy `install/MovieLinkBDProvider.cs3` to `/storage/emulated/0/Cloudstream3/plugins/`, grant CloudStream **All files access** if Android asks, then fully close and reopen the app. On some builds, local plugin files must be read-only; with ADB, run `adb shell chmod 444 /sdcard/Cloudstream3/plugins/MovieLinkBDProvider.cs3`.
+1. Copy `install/MovieLinkBDProvider.cs3` to your phone.
+2. Put it in `/storage/emulated/0/Cloudstream3/plugins/`
+   *(or adb: `adb push install/MovieLinkBDProvider.cs3 /storage/emulated/0/Cloudstream3/plugins/`)*
+3. CloudStream → **Settings → Extensions → Install from file** → pick the `.cs3`
+4. Restart the app → **MovieLinkBD** shows up in the provider list.
 
 The `.cs3` is a real plugin package (zip with `manifest.json` + `classes.dex`).
 The Kotlin stdlib is bundled inside the dex, so it has **no external dependencies**.
@@ -48,7 +49,7 @@ Validated: `dex\n035` header, file-size field matches, `MovieLinkBDPlugin` and
 
 ## Publish this repo
 
-For the existing GitHub repository, commit and push source changes to `main`; the workflow builds the plugin and publishes `repo.json` and `plugins.json` to `builds`. The setup commands below are for initializing a fresh fork only:
+The repo is **not on GitHub yet**. To make it a proper installable repository:
 
 ```bash
 cd MovieLinkBDProject
@@ -75,16 +76,13 @@ Then in **Settings → Actions → General**:
 - ✅ *Allow all actions and reusable workflows*
 - ✅ *Workflow permissions → Read and write permissions*
 
-The workflow has job-level `contents: write` permission so it can publish generated `.cs3` files to `builds`. The repository's **Settings → Actions → General → Workflow permissions** must also allow **Read and write permissions**.
+Without the second one the workflow can't push the built `.cs3` back to `builds`.
 
-The `builds/repo.json` file should point to the generated manifest on the same branch:
-```
-https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/builds/plugins.json
-```
-The seed copy is `builds-seed/repo.json`. Once CI has succeeded, add this repository URL in CloudStream via **Settings → Extensions → Add repository**:
+Once CI has run, the app can install straight from the repo:
 ```
 https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/builds/repo.json
 ```
+(add via **Settings → Extensions → Add repository**)
 
 ---
 
