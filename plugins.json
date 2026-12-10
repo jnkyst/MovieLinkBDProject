@@ -33,7 +33,7 @@
       "Movie",
       "TvSeries"
     ],
-    "version": 22,
+    "version": 23,
     "internalName": "Hdhub4u",
     "description": "v22 — emits resolved streams as they complete instead of waiting for all candidates; caps parallel resolutions at four and reduces resolver timeout/retry delay. Kotlin compile and CloudStream package build verified locally.",
     "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u-v22.cs3",
