@@ -18,6 +18,7 @@ import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lagradost.cloudstream3.utils.loadExtractor
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.joinAll
@@ -55,11 +56,10 @@ import org.jsoup.nodes.Element
  *     parser found zero rows and returned an empty episode list.
  *     [episodeAnchors] now understands BOTH layouts.
  *
- *  3. "No Links Found."  Playback depended entirely on hubdrive. Two things
- *     were wrong with that: it is one host among several, and nothing was
- *     surfaced when it failed. Playback now resolves hdstream4u as the
- *     primary source (clean HLS for every title we checked, movies and
- *     episodes alike) and falls back to hubdrive.
+ *  3. "No Links Found."  Playback previously depended on HubDrive/HubCloud
+ *     only, while watch-host links were filtered out. v23 retains Hub routes
+ *     as the preferred path, then delegates HDStream4u/HDPlay4u/Vidaraa URLs
+ *     to CloudStream extractors if the Hub routes produce no playable link.
  *
  * ── THE SITE (verified live) ────────────────────────────────────────────
  *
@@ -88,33 +88,16 @@ import org.jsoup.nodes.Element
  * response hashes identically to the home page). The real search is
  * Typesense at search.pingora.fyi, which needs only a Referer.
  *
- * ── SOURCE 1: hdstream4u (primary, clean HLS) ──────────────────────────
+ * ── LINK RESOLUTION ────────────────────────────────────────────────────
  *
- *   https://hdstream4u.com/file/<code>
- *   -> Dean-Edwards packed <script>; unpacking exposes
- *        var links={"hls2":"https://<cdn>/hls2/…/master.m3u8?t=…&s=…"}
- *   -> real HLS master: 480p / 720p / 960p / 1080p + Hindi & English audio.
+ *   HubDrive / HubCloud links are attempted first. HubDrive resolves to a
+ *   direct R2 file and supports byte ranges. If Hub routes return no playable
+ *   stream, HDStream4u / HDPlay4u / Vidaraa links are passed to CloudStream's
+ *   registered extractor APIs as a fallback. The provider never emits an
+ *   embed HTML page as if it were a video URL.
  *
- *   Verified live: Panchayat S05E01, Dark S01E01, The Devil's Hour S03E01,
- *   and Pathaan (movie) all yield a 200 application/vnd.apple.mpegurl master.
- *
- * ── SOURCE 2: hubdrive (fallback, direct file) ─────────────────────────
- *
- *   POST https://hubdrive.blog/ajax.php?ajax=direct-download   id=<fileid>
- *        X-Requested-With: XMLHttpRequest      ← the ONLY required header
- *   -> {"code":"200","data":{"gd":"https://pub-….r2.dev/<hash>","n":"…mkv"}}
- *   `gd` streams with HTTP 206 (Matroska, Accept-Ranges). Verified.
- *
- * ── NOT USED, ON PURPOSE ───────────────────────────────────────────────
- *
- *   hubcdn.club   Cloudflare JS challenge.
- *   greenmotors   JS cloaker; its payload needs a browser to decode and the
- *                 page it lands on is an ad "mediator". Dark's episode
- *                 numbers are anchored here, but the SAME row carries
- *                 hdstream4u, so nothing is lost by skipping it.
- *   hdplay4u      per-row "WATCH-1"; its stream is a `pa!~` base64 blob
- *                 decoded by obfuscated JS. Not needed — hdstream4u is on
- *                 every row that has it.
+ *   HubCDN's file pages are currently blocked by a Cloudflare Turnstile
+ *   challenge, so they are detected and reported but not passed to playback.
  *
  * ── RULES KEPT ─────────────────────────────────────────────────────────
  *  • 720p and above only — [passesQualityFilter] is the single decision point.
@@ -557,7 +540,12 @@ class Hdhub4u : MainAPI() {
     private val hubdriveRegex = Regex("""^https?://(?:www\.)?hubdrive\.[a-z]+/""", RegexOption.IGNORE_CASE)
     private val hubcloudRegex = Regex("""^https?://(?:www\.)?hubcloud\.[a-z]+/""", RegexOption.IGNORE_CASE)
     private val hubcdnRegex = Regex("""^https?://(?:www\.)?hubcdn\.[a-z]+/""", RegexOption.IGNORE_CASE)
-    /** Kept only so these can be recognised and rejected with a clear log. */
+    // Fallback watch hosts go through CloudStream's extractor registry; their
+    // HTML pages must never be emitted directly as video URLs.
+    private val watchFallbackRegex = Regex(
+        """^https?://(?:www\.)?(?:hdstream4u|hdplay4u|vidaraa)\.[a-z0-9.-]+/""",
+        RegexOption.IGNORE_CASE,
+    )
 
     /**
      * The Hub link page, e.g. https://hblinks.lol/archives/123581
@@ -611,29 +599,25 @@ class Hdhub4u : MainAPI() {
         hubdriveRegex.containsMatchIn(url) -> 6     // Drive  — primary
         hubcloudRegex.containsMatchIn(url) -> 5     // HubCloud: FSL > FSLv2 > Pixel
         hubcdnRegex.containsMatchIn(url) -> 1       // Turnstile-walled
-        else -> 0                                   // hdstream/play4u/vidaraa: not used
+        watchFallbackRegex.containsMatchIn(url) -> 0 // tried only after Hub sources fail
+        else -> 0
     }
 
     /**
-     * Which hosts may be turned into a playable stream.
-     *
-     * USER RULE (v9): Drive links only. hdstream4u, hdplay4u and vidaraa are
-     * not used, not as fallbacks, not when a page has nothing else. Every
-     * post publishes a Drive route — either hubdrive.file anchors directly,
-     * or the greenmotors anchor whose hblinks table carries hubdrive.file
-     * rows (verified on 12 of 12 posts: Dark 0 direct + 8 greenmotors,
-     * Devil's Hour 14 direct + 3 greenmotors). So dropping the side doors
-     * costs no coverage.
+     * Hosts this provider can attempt to resolve. HubDrive/HubCloud routes
+     * stay preferred; watch hosts are only tried if the Hub routes produce no
+     * playable links. Watch pages are resolved through CloudStream extractors.
      */
     private fun isAllowedHost(url: String): Boolean =
         isHubLinkPage(url) ||          // hblinks / greenmotors — the Drive route
             hubdriveRegex.containsMatchIn(url) ||
             hubcloudRegex.containsMatchIn(url) ||
-            hubcdnRegex.containsMatchIn(url)
+            hubcdnRegex.containsMatchIn(url) ||
+            watchFallbackRegex.containsMatchIn(url)
 
     /** Anything that counts as a source when parsing a page. */
     private val anySourceRegex = Regex(
-        """hubdrive\.[a-z]+/(?:file|packs)/|hubcloud\.[a-z]+/drive/|hubcdn\.[a-z]+/file/|hblinks\.[a-z]+/archives/|greenmotors\.[a-z]+/\?id=""",
+        """hubdrive\.[a-z]+/(?:file|packs)/|hubcloud\.[a-z]+/drive/|hubcdn\.[a-z]+/file/|hblinks\.[a-z]+/archives/|greenmotors\.[a-z]+/\?id=|(?:hdstream4u|hdplay4u|vidaraa)\.[a-z0-9.-]+/""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -1023,6 +1007,7 @@ class Hdhub4u : MainAPI() {
                     // Drive row (22 calls) to answer "which quality?" — doing
                     // that for every episode of every post is why the list
                     // crawled. A Hub link row means "Drive", and that is enough.
+                    chosen != null && watchFallbackRegex.containsMatchIn(chosen.url) -> "Watch"
                     chosen != null -> "Drive"
                     else -> "no source"
                 }
@@ -1109,12 +1094,12 @@ class Hdhub4u : MainAPI() {
         val anchors = movieAnchors(doc)
         val qualities = anchors.filter { passesQualityFilter(it.label) }
             .mapNotNull { qualityOf(it.label) }.distinct().sorted()
-        // Drive only: hdstream4u is not a source here, so it must not put
-        // "[Streaming Available]" in the plot either.
+        // Show a compact availability hint when a recognized source exists.
         val span = when {
             qualities.isNotEmpty() -> "[" + qualities.joinToString(", ") { prettyQuality(it) } + " Available]"
             anchors.any { isHubLinkPage(it.url) || hubdriveRegex.containsMatchIn(it.url) } ->
                 "[Drive Available]"
+            anchors.any { watchFallbackRegex.containsMatchIn(it.url) } -> "[Watch Available]"
             else -> null
         }
         Log.i(TAG, "load: movie '${title.take(40)}' ${anchors.size} sources span=$span")
@@ -1193,9 +1178,17 @@ class Hdhub4u : MainAPI() {
                 val href = a.absUrl("href").ifBlank { a.attr("href").trim() }
                 hubdriveRegex.containsMatchIn(href)
             }
-            val chosen = if (directDrive.isNotEmpty()) directDrive else anchors.filter { a ->
+            val watchFallbacks = anchors.filter { a ->
                 val href = a.absUrl("href").ifBlank { a.attr("href").trim() }
-                isHubLinkPage(href) || hubcloudRegex.containsMatchIn(href)
+                watchFallbackRegex.containsMatchIn(href)
+            }
+            // Prefer direct HubDrive URLs, but retain watch-host links as a
+            // fallback for cases where the Hub resolver is blocked or empty.
+            val chosen = (directDrive + watchFallbacks).distinct().ifEmpty {
+                anchors.filter { a ->
+                    val href = a.absUrl("href").ifBlank { a.attr("href").trim() }
+                    isHubLinkPage(href) || hubcloudRegex.containsMatchIn(href)
+                }
             }
             for (a in chosen) {
                 val href = a.absUrl("href").ifBlank { a.attr("href").trim() }
@@ -1211,8 +1204,9 @@ class Hdhub4u : MainAPI() {
         for (a in doc.select("a[href]")) {
             val num = episodeNumber(a.text()) ?: continue
             val self = a.absUrl("href").ifBlank { a.attr("href").trim() }
-            if (self.isNotBlank() && isHubLinkPage(self)) {
-                out.add(Src(num, "Drive", self, isHubDoor = true))
+            if (self.isNotBlank() && (isHubLinkPage(self) || watchFallbackRegex.containsMatchIn(self))) {
+                out.add(Src(num, if (isHubLinkPage(self)) "Drive" else a.text().trim(), self,
+                    isHubDoor = isHubLinkPage(self)))
             }
         }
 
@@ -1231,7 +1225,7 @@ class Hdhub4u : MainAPI() {
                 if (ownAnchors.any { a ->
                         val u = a.absUrl("href").ifBlank { a.attr("href") }
                         hubdriveRegex.containsMatchIn(u) || isHubLinkPage(u) ||
-                            hubcloudRegex.containsMatchIn(u)
+                            hubcloudRegex.containsMatchIn(u) || watchFallbackRegex.containsMatchIn(u)
                     }) continue
             }
 
@@ -1415,6 +1409,21 @@ class Hdhub4u : MainAPI() {
                 return
             }
             for (resolved in resolvedList.sortedBy { it.quality }) {
+                val original = resolved.originalLink
+                if (original != null) {
+                    val q = listOf(resolved.quality, original.quality, qualityFromName(src.label))
+                        .filter { it > 0 }.maxOrNull() ?: 0
+                    if (q !in wantedQuality) {
+                        Log.i(TAG, "loadLinks: skip extractor ${original.name} quality=$q")
+                        continue
+                    }
+                    if (emitted.add("$q|${original.name}|${original.url}")) {
+                        callback.invoke(original)
+                        Log.i(TAG, "loadLinks: + ${original.name} ${original.url.take(60)}")
+                        found = true
+                    }
+                    continue
+                }
                 val menu = listOf(resolved.serverLabel to resolved.url) + resolved.extra
                 for ((label, subUrl) in resolved.subs) {
                     try {
@@ -1478,34 +1487,52 @@ class Hdhub4u : MainAPI() {
                 }.thenBy { it.quality.takeIf { q -> q > 0 } ?: qualityOf(it.label) ?: Int.MAX_VALUE }
             )
 
-            // Emit as each resolve completes instead of awaiting every source
-            // with awaitAll(). This allows playback from the first good stream
-            // while slower alternatives continue resolving in parallel.
-            coroutineScope {
-                val completed = kotlinx.coroutines.channels.Channel<Pair<Src, List<Resolved>>>(
-                    kotlinx.coroutines.channels.Channel.UNLIMITED
-                )
-                val jobs = orderedSources.map { src ->
-                    launch {
-                        val result = try {
-                            resolutionGate.withPermit {
-                                withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-                                    resolveSource(src.url, pageUrl, src.label, episode)
-                                } ?: emptyList()
+            val primarySources = orderedSources.filterNot { watchFallbackRegex.containsMatchIn(it.url) }
+            val fallbackSources = orderedSources.filter { watchFallbackRegex.containsMatchIn(it.url) }
+
+            suspend fun resolveBatch(batch: List<Src>) {
+                if (batch.isEmpty()) return
+                // Emit each result as it completes. This keeps HubDrive quick
+                // while we avoid invoking the slower watch extractors unless
+                // every preferred Hub source failed to produce a playable link.
+                coroutineScope {
+                    val completed = kotlinx.coroutines.channels.Channel<Pair<Src, List<Resolved>>>(
+                        kotlinx.coroutines.channels.Channel.UNLIMITED
+                    )
+                    val jobs = batch.map { src ->
+                        launch {
+                            val result = try {
+                                resolutionGate.withPermit {
+                                    withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
+                                        resolveSource(
+                                            link = src.url,
+                                            pageUrl = pageUrl,
+                                            pageLabel = src.label,
+                                            episode = episode,
+                                            subtitleCallback = subtitleCallback,
+                                        )
+                                    } ?: emptyList()
+                                }
+                            } catch (e: Exception) {
+                                Log.e(TAG, "resolve err ${src.host}: ${e.message}")
+                                emptyList()
                             }
-                        } catch (e: Exception) {
-                            Log.e(TAG, "resolve err ${src.host}: ${e.message}")
-                            emptyList()
+                            completed.send(src to result)
                         }
-                        completed.send(src to result)
                     }
+                    repeat(jobs.size) {
+                        val (src, resolvedList) = completed.receive()
+                        emitResolved(src, resolvedList)
+                    }
+                    jobs.joinAll()
+                    completed.close()
                 }
-                repeat(jobs.size) {
-                    val (src, resolvedList) = completed.receive()
-                    emitResolved(src, resolvedList)
-                }
-                jobs.joinAll()
-                completed.close()
+            }
+
+            resolveBatch(primarySources)
+            if (!found && fallbackSources.isNotEmpty()) {
+                Log.i(TAG, "loadLinks: Hub sources yielded no playable links; trying watch-host extractors")
+                resolveBatch(fallbackSources)
             }
 
             if (found) break
@@ -1622,6 +1649,7 @@ class Hdhub4u : MainAPI() {
         val extra: List<Pair<String, String>> = emptyList(),  // label to url
         val size: String = "",                                // "1.2 GB" when known
         val fileName: String = "",                            // real name from the drive
+        val originalLink: ExtractorLink? = null,               // preserve extractor headers/referer
     )
 
     /**
@@ -1644,20 +1672,13 @@ class Hdhub4u : MainAPI() {
         get() = sharedLastRefusal
         set(value) { sharedLastRefusal = value }
 
-    /**
-     * HubDrive and HubCloud only.
-     *
-     * Everything else is rejected on purpose — hdstream4u, hdplay4u, vidaraa
-     * and the greenmotors interstitial are not used by request. On the site
-     * today that means: titles whose only sources are those hosts will report
-     * "no HubDrive / HubCloud link" rather than silently playing from a host
-     * that was ruled out.
-     */
+    /** Resolve Hub routes directly and delegate supported watch hosts to CloudStream extractors. */
     private suspend fun resolveSource(
         link: String,
         pageUrl: String? = null,
         pageLabel: String = "",
         episode: Int? = null,
+        subtitleCallback: (SubtitleFile) -> Unit,
     ): List<Resolved> {
         val host = hostOf(link)
         return when {
@@ -1673,13 +1694,50 @@ class Hdhub4u : MainAPI() {
                 Log.w(TAG, "hubcdn ($host): Cloudflare Turnstile challenge — not resolvable")
                 emptyList()
             }
-            // Everything else is refused by name. hdstream4u / hdplay4u /
-            // vidaraa used to be listed here as fallbacks; they are gone, so
-            // there is no code path left that can hand one to the player.
+            watchFallbackRegex.containsMatchIn(link) -> resolveWithCloudStreamExtractor(
+                link = link,
+                referer = pageUrl?.takeIf { it.isNotBlank() } ?: mainUrl,
+                pageLabel = pageLabel,
+                subtitleCallback = subtitleCallback,
+            )
             else -> {
-                Log.w(TAG, "no Drive resolver for $host — refusing (Drive links only)")
+                Log.w(TAG, "no resolver registered for $host")
                 emptyList()
             }
+        }
+    }
+
+    /**
+     * Delegate watch-host pages to CloudStream's extractor registry. Do not
+     * emit the embed HTML URL itself: only links returned by an extractor are
+     * candidates for playback. Keep the original ExtractorLink so its headers,
+     * referer and host-specific metadata survive the provider's filtering.
+     */
+    private suspend fun resolveWithCloudStreamExtractor(
+        link: String,
+        referer: String,
+        pageLabel: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+    ): List<Resolved> {
+        val extracted = mutableListOf<ExtractorLink>()
+        return try {
+            loadExtractor(link, referer, subtitleCallback) { extractedLink ->
+                extracted.add(extractedLink)
+            }
+            extracted.map { item ->
+                val quality = listOf(item.quality, qualityFromName(item.name), qualityFromName(pageLabel))
+                    .filter { it > 0 }.maxOrNull() ?: 0
+                Resolved(
+                    url = item.url,
+                    type = item.type,
+                    quality = quality,
+                    serverLabel = item.name,
+                    originalLink = item,
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "extractor fallback failed for ${hostOf(link)}: ${e.message}")
+            emptyList()
         }
     }
 
