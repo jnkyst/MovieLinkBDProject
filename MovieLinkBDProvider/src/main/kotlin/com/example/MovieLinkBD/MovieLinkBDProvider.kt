@@ -39,7 +39,7 @@ import java.util.concurrent.ConcurrentHashMap
  *    (`<random>.movielinkbd.de`). Landing pages link out to the current
  *    host, and every content page declares its own canonical/og:url, so
  *    [resolveHost] re-anchors `mainUrl` from any page fetched. Old hosts
- *    302 to the live one, so a stale host self-heals.
+ *    302 to the live one, so a stale, host self-heals.
  *
  * 2. Listings are `<div class="movie-card">` blocks inside
  *    `<div class="movie-cards-container">`. Each card holds a link to
