@@ -2,7 +2,19 @@
 
 A working CloudStream provider for **MovieLinkBD** (`https://movielinkbd.com/`), written in Kotlin.
 
-Last verified against the live site: **2026-12-05**.
+Last verified against the live site: **2026-12-09**.
+
+> ### HDHub4u — v23 source update · **build pending**
+> The source now keeps HDStream4u / HDPlay4u / Vidaraa links as last-resort
+> fallbacks via CloudStream's extractor registry, after preferred HubDrive /
+> HubCloud routes fail. It does not emit embed HTML as video. See
+> [`V23_SOURCE_PENDING_BUILD.md`](V23_SOURCE_PENDING_BUILD.md).
+>
+> **Current installable release:** `install/Hdhub4u-v22.cs3` (verified). The v23
+> source has not yet been built into a `.cs3`; do not treat v23 as install-ready.
+> After CI succeeds, use the package and generated manifest from the `builds`
+> branch. The v22 R2 derivation details remain in
+> [`V20_R2_KEY_DERIVATION.md`](V20_R2_KEY_DERIVATION.md).
 
 > ⚠️ **If you're reading this because `github.com/jnkyst/MovieLinkBDProject` shows 404:**
 > the repo has not been created/pushed yet — see [Publish this repo](#publish-this-repo) below.
@@ -16,7 +28,8 @@ Last verified against the live site: **2026-12-05**.
 MovieLinkBDProject/
 ├── .github/workflows/build.yml      ← CI: builds the .cs3 + plugins.json onto `builds`
 ├── install/
-│   ├── MovieLinkBDProvider.cs3      ← PREBUILT, INSTALLABLE (695 KB, self-contained)
+│   ├── Hdhub4u-v22.cs3              ← LAST VERIFIED INSTALLABLE PACKAGE; v23 source is pending CI
+│   ├── MovieLinkBDProvider.cs3      ← PREBUILT, INSTALLABLE (690 KB, self-contained)
 │   └── plugins.json                 ← repository index entry (for hosting)
 ├── builds-seed/repo.json            ← file to put on the `builds` branch
 ├── MovieLinkBDProvider/             ← the plugin source
@@ -76,13 +89,16 @@ Then in **Settings → Actions → General**:
 - ✅ *Allow all actions and reusable workflows*
 - ✅ *Workflow permissions → Read and write permissions*
 
-Without the second one the workflow can't push the built `.cs3` back to `builds`.
+The workflow has job-level `contents: write` permission so it can publish generated `.cs3` files to `builds`. The repository's **Settings → Actions → General → Workflow permissions** must also allow **Read and write permissions**.
 
-Once CI has run, the app can install straight from the repo:
+The `builds/repo.json` file should point to the generated manifest on the same branch:
+```
+https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/builds/plugins.json
+```
+The seed copy is `builds-seed/repo.json`. Once CI has succeeded, add this repository URL in CloudStream via **Settings → Extensions → Add repository**:
 ```
 https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/builds/repo.json
 ```
-(add via **Settings → Extensions → Add repository**)
 
 ---
 

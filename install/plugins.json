@@ -1,22 +1,42 @@
 [
-    {
-        "iconUrl": "https://img.movielinkapp.com/img/movielinkbd.webp",
-        "apiVersion": 1,
-        "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
-        "fileSize": 695399,
-        "status": 1,
-        "language": "hi",
-        "authors": [
-            "jnkyst"
-        ],
-        "tvTypes": [
-            "Movie",
-            "TvSeries"
-        ],
-        "version": 1,
-        "internalName": "MovieLinkBDProvider",
-        "description": "Movies & web series from MovieLinkBD (Hindi / Bollywood / dual-audio)",
-        "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/builds/MovieLinkBDProvider.cs3",
-        "name": "MovieLinkBD"
-    }
+  {
+    "iconUrl": "https://img.movielinkapp.com/img/movielinkbd.webp",
+    "apiVersion": 1,
+    "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
+    "fileSize": 706819,
+    "status": 1,
+    "language": "hi",
+    "authors": [
+      "jnkyst"
+    ],
+    "tvTypes": [
+      "Movie",
+      "TvSeries"
+    ],
+    "version": 9,
+    "internalName": "MovieLinkBDProvider",
+    "description": "Movies & web series from MovieLinkBD (Hindi / Bollywood / dual-audio)",
+    "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/MovieLinkBDProvider.cs3",
+    "name": "MovieLinkBD"
+  },
+  {
+    "iconUrl": "https://new17.hdhub4u.cl/wp-content/uploads/2021/05/cropped-cropped-1-1-1-2-1-192x192.png",
+    "apiVersion": 1,
+    "repositoryUrl": "https://github.com/jnkyst/MovieLinkBDProject",
+    "fileSize": 87117,
+    "status": 1,
+    "language": "hi",
+    "authors": [
+      "jnkyst"
+    ],
+    "tvTypes": [
+      "Movie",
+      "TvSeries"
+    ],
+    "version": 22,
+    "internalName": "Hdhub4u",
+    "description": "v22 — emits resolved streams as they complete instead of waiting for all candidates; caps parallel resolutions at four and reduces resolver timeout/retry delay. Kotlin compile and CloudStream package build verified locally.",
+    "url": "https://raw.githubusercontent.com/jnkyst/MovieLinkBDProject/main/install/Hdhub4u-v22.cs3",
+    "name": "HDHub4u"
+  }
 ]
