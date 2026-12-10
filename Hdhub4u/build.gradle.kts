@@ -1,7 +1,7 @@
 // Build metadata for the Hdhub4u plugin.
 // Docs: https://recloudstream.github.io/csdocs/devs/using-plugin-template/
 
-version = 21
+version = 22
 
 cloudstream {
     description = "Movies, web series and episodes from HDHub4u, 720p and above"

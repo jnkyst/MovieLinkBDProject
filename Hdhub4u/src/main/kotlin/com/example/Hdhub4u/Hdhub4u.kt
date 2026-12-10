@@ -19,7 +19,8 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -1402,25 +1403,59 @@ class Hdhub4u : MainAPI() {
 
         var found = false
         var lastError: String? = null
-        // One entry per distinct stream URL, so the picker shows every server
-        // that actually works instead of collapsing to a single link.
+        // Deduplicate while allowing fast candidates to reach CloudStream as
+        // soon as they resolve; a slow season-pack mirror no longer blocks a
+        // direct episode/movie link from being reported.
         val emitted = mutableSetOf<String>()
-        // Emitted at the end, sorted, so the picker always reads
-        // 720p -> 1080p -> 2160p no matter which row answered first.
-        val pending = mutableListOf<Triple<Int, String, ExtractorLink>>()
+        val resolutionGate = Semaphore(MAX_PARALLEL_RESOLVES)
 
-        // Each candidate is resolved concurrently: a greenmotors row fans out
-        // to one POST per Drive row, and doing those one after another is
-        // what made a 9-row episode take half a minute.
-        // ── Resolve, and recover from a bad first pass ──────────────────
-        // One pass is not enough. A replaced mirror, a cold Cloudflare cookie
-        // or a rate-limited hubdrive will empty every candidate at once, and
-        // the correct answer is not "no links found" — it is to re-resolve
-        // the base host, re-read the page and try again from scratch.
+        suspend fun emitResolved(src: Src, resolvedList: List<Resolved>) {
+            if (resolvedList.isEmpty()) {
+                lastError = "${src.host}: no playable stream"
+                return
+            }
+            for (resolved in resolvedList.sortedBy { it.quality }) {
+                val menu = listOf(resolved.serverLabel to resolved.url) + resolved.extra
+                for ((label, subUrl) in resolved.subs) {
+                    try {
+                        subtitleCallback.invoke(SubtitleFile(label, subUrl))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "subtitle skipped: ${e.message}")
+                    }
+                }
+                for ((srvLabel, srvUrl) in menu) {
+                    val q = listOf(resolved.quality, qualityFromName(srvLabel))
+                        .filter { it > 0 }.maxOrNull() ?: src.quality
+                    if (q !in wantedQuality) {
+                        Log.i(TAG, "loadLinks: skip ${if (q > 0) prettyQuality(q) else "unknown"} " +
+                            "(not 720/1080/2160) ${srvUrl.take(60)}")
+                        continue
+                    }
+                    val server = srvLabel.substringAfter("Download ", "").trim()
+                        .trim('[', ']').ifBlank { src.host }
+                    if (!emitted.add("$q|$server|$srvUrl")) continue
+                    val linkSize = resolved.size.ifBlank { humanSize(src.label) }
+                    val title = linkTitle(q, linkSize, server)
+                    callback.invoke(
+                        newExtractorLink(
+                            source = name,
+                            name = title,
+                            url = srvUrl,
+                            type = resolved.type,
+                        ) {
+                            this.quality = q
+                            this.referer = mainUrl
+                        }
+                    )
+                    Log.i(TAG, "loadLinks: + $title  ${srvUrl.take(60)}")
+                    found = true
+                }
+            }
+        }
+
         var sourcesNow = sources
         for (attempt in 1..LINK_ATTEMPTS) {
             if (attempt > 1) {
-                // Drop anything the previous pass cached and rebuild the list.
                 Log.w(TAG, "loadLinks: pass $attempt — re-resolving the mirror")
                 ensureBase(force = true)
                 val again = (if (inline.isNotBlank()) listOf(Src(episode ?: 0, "", inline)) else emptyList()) +
@@ -1433,86 +1468,48 @@ class Hdhub4u : MainAPI() {
                 }
             }
 
-        val resolvedPairs = coroutineScope {
-            sourcesNow.map { src ->
-                async {
-                    src to (try {
-                        withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-                            resolveSource(src.url, pageUrl, src.label, episode)
-                        } ?: emptyList()
-                    } catch (e: Exception) {
-                        Log.e(TAG, "resolve err ${src.host}: ${e.message}")
-                        emptyList()
-                    })
-                }
-            }.awaitAll()
-        }
+            val orderedSources = sourcesNow.sortedWith(
+                compareBy<Src> {
+                    when {
+                        hubdriveRegex.containsMatchIn(it.url) -> 0
+                        isHubLinkPage(it.url) -> 1
+                        else -> 2
+                    }
+                }.thenBy { it.quality.takeIf { q -> q > 0 } ?: qualityOf(it.label) ?: Int.MAX_VALUE }
+            )
 
-        for ((src, resolvedList) in resolvedPairs) {
-            if (resolvedList.isEmpty()) {
-                lastError = "${src.host}: no playable stream"
-                continue
-            }
-            for (resolved in resolvedList) {
-                // HubCloud hands back the whole server menu (FSL, FSLv2, Pixel),
-                // so emit the first entry under its own label and the rest after.
-                val menu = listOf(resolved.serverLabel to resolved.url) + resolved.extra
-
-                for ((label, subUrl) in resolved.subs) {
-                    try {
-                        subtitleCallback.invoke(SubtitleFile(label, subUrl))
-                    } catch (e: Exception) {
-                        Log.w(TAG, "subtitle skipped: ${e.message}")
+            // Emit as each resolve completes instead of awaiting every source
+            // with awaitAll(). This allows playback from the first good stream
+            // while slower alternatives continue resolving in parallel.
+            coroutineScope {
+                val completed = kotlinx.coroutines.channels.Channel<Pair<Src, List<Resolved>>>(
+                    kotlinx.coroutines.channels.Channel.UNLIMITED
+                )
+                val jobs = orderedSources.map { src ->
+                    launch {
+                        val result = try {
+                            resolutionGate.withPermit {
+                                withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
+                                    resolveSource(src.url, pageUrl, src.label, episode)
+                                } ?: emptyList()
+                            }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "resolve err ${src.host}: ${e.message}")
+                            emptyList()
+                        }
+                        completed.send(src to result)
                     }
                 }
-
-                for ((srvLabel, srvUrl) in menu) {
-                    // The stream's own quality wins; the page label is only a
-                    // fallback, because the label is routinely wrong.
-                    val q = listOf(resolved.quality, qualityFromName(srvLabel))
-                        .filter { it > 0 }.maxOrNull()
-                        ?: src.quality
-                    // Only 720p / 1080p / 2160p, as asked.
-                    if (q !in wantedQuality) {
-                        Log.i(TAG, "loadLinks: skip ${if (q > 0) prettyQuality(q) else "unknown"} " +
-                            "(not 720/1080/2160) ${srvUrl.take(60)}")
-                        continue
-                    }
-                    val server = srvLabel.substringAfter("Download ", "").trim()
-                        .trim('[', ']').ifBlank { src.host }
-                    if (!emitted.add("$q|$server|$srvUrl")) continue
-                    pending.add(
-                        Triple(
-                            q,
-                            linkTitle(q, resolved.size, server),
-                            newExtractorLink(
-                                source = name,
-                                name = linkTitle(q, resolved.size, server),
-                                url = srvUrl,
-                                type = resolved.type,
-                            ) {
-                                this.quality = q
-                                this.referer = mainUrl
-                            },
-                        )
-                    )
-                    Log.i(TAG, "loadLinks: + ${linkTitle(q, resolved.size, server)}  ${srvUrl.take(60)}")
-                    found = true
+                repeat(jobs.size) {
+                    val (src, resolvedList) = completed.receive()
+                    emitResolved(src, resolvedList)
                 }
-            }
-        }
-
-            // ── ordered emit: 720p, 1080p, 2160p ──
-            for ((q, title, link) in pending.sortedBy { it.first }) {
-                callback.invoke(link)
+                jobs.joinAll()
+                completed.close()
             }
 
             if (found) break
             Log.w(TAG, "loadLinks: pass $attempt resolved nothing usable")
-            // A 408 is a network-level refusal, not a cold cookie. Re-running
-            // the whole resolve two more times just burns 6s of the user's
-            // time and makes the throttle more annoyed — say why and stop.
-            // A blank reply is different: that one really can clear.
             if (lastRefusal?.contains("408") == true) {
                 Log.w(TAG, "loadLinks: stopping early — hubdrive refused this network outright")
                 break
@@ -2199,14 +2196,11 @@ class Hdhub4u : MainAPI() {
      *
      *     GET  /file/<id>                      -> "The.Devils.Hour.S03E01…mkv"
      *     md5  that name                       -> 798555f83bc4f75964b988f613012b3c
-     *     HEAD https://pub-<acct>.r2.dev/<key> -> 200, video/matroska
+     *     Range GET https://pub-<acct>.r2.dev/<key> -> 206 + exact size
      *
-     * Returns null when the page will not give a filename or the derived url
-     * does not exist, so the caller can fall back to the mint call.
-     *
-     * The R2 account is read from the page when it publishes one; otherwise
-     * the known host is used. Object keys are md5, so a wrong account simply
-     * 404s and the fallback takes over — there is no silent wrong answer.
+     * The Range request verifies the deterministic URL and gets exact file
+     * size before the player opens the stream. If derivation fails, the
+     * caller safely falls back to the site's mint endpoint.
      */
     private suspend fun deriveDriveUrl(id: String, link: String): Resolved? {
         val page = try {
@@ -2272,7 +2266,7 @@ class Hdhub4u : MainAPI() {
         return null
     }
 
-    /** Size only when the name itself states one; the HEAD is authoritative. */
+    /** File-name size fallback when the small Range probe cannot report size. */
     private fun humanSizeFromName(name: String): String {
         val m = Regex("""(\d+(?:\.\d+)?)\s*(TB|GB|MB)""", RegexOption.IGNORE_CASE).find(name)
             ?: return ""
@@ -2553,7 +2547,9 @@ class Hdhub4u : MainAPI() {
         private const val R2_ACCOUNT = "pub-473152b005b04008bfed486a9106e129"
 
         private const val BUILT_IN_FALLBACK_HOST = "https://new17.hdhub4u.cl/"
-        private const val RESOLVE_TIMEOUT_MS = 25_000L
+        private const val RESOLVE_TIMEOUT_MS = 15_000L
+        /** Keep source fan-out bounded to avoid swamping mobile connections. */
+        private const val MAX_PARALLEL_RESOLVES = 4
 
         /**
          * State that must outlive a single provider instance.
@@ -2607,7 +2603,7 @@ class Hdhub4u : MainAPI() {
         private val hubdriveGate = Semaphore(1)
         private const val HUBDRIVE_GAP_MS = 250L
         /** How many full resolve passes before reporting "no links". */
-        private const val LINK_ATTEMPTS = 3
+        private const val LINK_ATTEMPTS = 2
         /** Per-episode budget for the resolution probe that fills the label. */
         private const val EPISODE_QUALITY_PROBE_MS = 6_000L
     }
